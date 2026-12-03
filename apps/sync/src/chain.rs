@@ -261,7 +261,25 @@ pub async fn normalize(
 
 // Walk only the new suffix, stopping at a shared ancestor. Also repair the
 // lower boundary when a missing parent arrives in a later backfill page.
-async fn select_path(conn: &mut PgConnection, d: Uuid, g: i64, tip: &str) -> Result<()> {
+//
+// Returns the parent hash when the walk stopped, entirely above the selected
+// branch, only because that parent's header has not arrived yet (the enforcer
+// reports a block before the node poll brings its header, and backfill pages
+// can arrive out of order). The selected branch is then kept: replacing it
+// would leave the suffix alone in chain_members (one row on 2026-12-02), and
+// every later cycle would rebuild thousands of members. Until the parent
+// arrives the suffix may as well start a fork, as with an unknown tip, so the
+// branch stays provisional. Everything else still replaces the branch, and
+// assess() reports it as before: a suffix that reaches into the branch's
+// heights, a conflicted header, a tip header at another height than reported
+// (`tip_height`), or a parent that is present but inconsistent.
+async fn select_path(
+    conn: &mut PgConnection,
+    d: Uuid,
+    g: i64,
+    tip: &str,
+    tip_height: Option<i32>,
+) -> Result<Option<String>> {
     sqlx::query("CREATE TEMP TABLE pulse_path ON COMMIT DROP AS WITH RECURSIVE walk AS (
         SELECT h.*,EXISTS(SELECT 1 FROM projection.chain_members m WHERE m.dataset_id=$1 AND m.generation=$2 AND m.hash=h.hash) AS shared
         FROM projection.chain_headers h WHERE h.dataset_id=$1 AND h.generation=$2 AND h.hash=$3
@@ -270,10 +288,18 @@ async fn select_path(conn: &mut PgConnection, d: Uuid, g: i64, tip: &str) -> Res
         WHERE NOT c.shared AND NOT c.conflicted AND NOT p.conflicted AND p.height=c.height-1 AND c.block_work>0 AND p.chain_work+c.block_work=c.chain_work)
         SELECT * FROM walk")
         .bind(d).bind(g).bind(tip).execute(&mut *conn).await?;
-    sqlx::query("DELETE FROM projection.chain_members WHERE dataset_id=$1 AND generation=$2 AND height>coalesce((SELECT min(height) FROM pulse_path WHERE shared),-1)")
-        .bind(d).bind(g).execute(&mut *conn).await?;
-    sqlx::query("INSERT INTO projection.chain_members SELECT $1,$2,height,hash FROM pulse_path ON CONFLICT(dataset_id,generation,height) DO UPDATE SET hash=excluded.hash")
-        .bind(d).bind(g).execute(&mut *conn).await?;
+    let awaiting: Option<String> = sqlx::query_scalar("SELECT p.parent FROM (SELECT * FROM pulse_path ORDER BY height LIMIT 1) p
+        WHERE NOT EXISTS(SELECT 1 FROM pulse_path WHERE shared OR conflicted)
+          AND EXISTS(SELECT 1 FROM pulse_path WHERE hash=$3 AND height=$4)
+          AND NOT EXISTS(SELECT 1 FROM projection.chain_headers h WHERE h.dataset_id=$1 AND h.generation=$2 AND h.hash=p.parent)
+          AND p.height>(SELECT max(height) FROM projection.chain_members WHERE dataset_id=$1 AND generation=$2)")
+        .bind(d).bind(g).bind(tip).bind(tip_height).fetch_optional(&mut *conn).await?;
+    if awaiting.is_none() {
+        sqlx::query("DELETE FROM projection.chain_members WHERE dataset_id=$1 AND generation=$2 AND height>coalesce((SELECT min(height) FROM pulse_path WHERE shared),-1)")
+            .bind(d).bind(g).execute(&mut *conn).await?;
+        sqlx::query("INSERT INTO projection.chain_members SELECT $1,$2,height,hash FROM pulse_path ON CONFLICT(dataset_id,generation,height) DO UPDATE SET hash=excluded.hash")
+            .bind(d).bind(g).execute(&mut *conn).await?;
+    }
     sqlx::query("DROP TABLE pulse_path")
         .execute(&mut *conn)
         .await?;
@@ -283,7 +309,7 @@ async fn select_path(conn: &mut PgConnection, d: Uuid, g: i64, tip: &str) -> Res
         WHERE NOT c.conflicted AND NOT p.conflicted AND p.height=c.height-1 AND c.block_work>0 AND p.chain_work+c.block_work=c.chain_work)
         INSERT INTO projection.chain_members SELECT $1,$2,height,hash FROM lower ON CONFLICT DO NOTHING")
         .bind(d).bind(g).execute(&mut *conn).await?;
-    Ok(())
+    Ok(awaiting)
 }
 async fn assess(conn: &mut PgConnection, d: Uuid, g: i64, state: &mut BranchState) -> Result<()> {
     let Some(tip) = state.tip_hash.clone() else {
@@ -303,7 +329,15 @@ async fn assess(conn: &mut PgConnection, d: Uuid, g: i64, state: &mut BranchStat
         }
         return Ok(());
     }
-    select_path(conn, d, g, &tip).await?;
+    // Same for a known tip whose parent header is still missing: keep the
+    // selected branch and its verified range until the parent arrives.
+    if let Some(parent) = select_path(conn, d, g, &tip, state.tip_height).await? {
+        if state.status != "ambiguous" {
+            state.basis = "missing_parent".into();
+        }
+        state.missing_parent = Some(parent);
+        return Ok(());
+    }
     let boundary=sqlx::query("SELECT h.*,d.activation_height,d.activation_block_hash FROM projection.chain_members m JOIN projection.chain_headers h ON h.dataset_id=m.dataset_id AND h.generation=m.generation AND h.hash=m.hash JOIN ingest.datasets d ON d.dataset_id=m.dataset_id WHERE m.dataset_id=$1 AND m.generation=$2 ORDER BY m.height LIMIT 1")
         .bind(d).bind(g).fetch_optional(&mut *conn).await?;
     state.verified_from_height = None;
@@ -592,6 +626,85 @@ pub async fn apply(
     Ok(complete)
 }
 
+/// Earlier results for one coverage stream with the same start, newest first,
+/// below source revision $8, in pages of $9: the source revision, the end each
+/// one verified and that end's hash. Binds: dataset, generation, stream,
+/// sidechain, sidechain instance, contract, `_start`, revision bound, page size.
+/// certify() writes `_through_hash` only with `verified_through_height`, as the
+/// member there.
+const PRIOR_COVERAGE: &str = "SELECT v.source_revision,(v.result->>'verified_through_height')::integer,v.result->>'_through_hash'
+    FROM projection.chain_coverage v
+    JOIN ingest.coverage_revisions c ON c.dataset_id=v.dataset_id AND c.revision_id=v.source_revision
+    WHERE v.dataset_id=$1 AND v.generation=$2 AND c.stream=$3 AND c.sidechain IS NOT DISTINCT FROM $4
+      AND c.sidechain_instance_id IS NOT DISTINCT FROM $5 AND c.event_contract_version=$6 AND v.result->>'_start'=$7
+      AND v.result->>'_through_hash' IS NOT NULL AND v.result->>'verified_through_height' IS NOT NULL
+      AND v.source_revision<$8
+    ORDER BY v.source_revision DESC LIMIT $9";
+const PRIOR_COVERAGE_PAGE: i64 = 256;
+
+/// The end of the newest earlier result for the coverage stream of `revision`
+/// (an ingest.coverage_revisions row) whose last verified block is still on the
+/// selected branch.
+///
+/// Candidates and membership are separate statements on purpose, so that
+/// chain_members is read once per page of candidates, in one batch, and no plan
+/// can put it inside a loop. Its statistics lag behind the transaction: on
+/// 2026-12-02 they said one row while the cycle had just inserted ~12,900, and
+/// a single query that checked membership per candidate ran as chain_members x
+/// a scan of chain_coverage, 25-120 s per stream against the 60 s
+/// statement_timeout. The sync rolled back every cycle for 26 h, so the
+/// statistics never caught up. A per-candidate probe on the full key is no
+/// cure: with those statistics and indexes grown by the churn of the branch,
+/// the planner prefers a sequential scan of chain_members per candidate (the
+/// test below reproduces it). The newest page almost always holds the answer.
+async fn prior_through(
+    conn: &mut PgConnection,
+    d: Uuid,
+    g: i64,
+    revision: &sqlx::postgres::PgRow,
+    start: i32,
+) -> Result<Option<i32>> {
+    let mut below = i64::MAX;
+    loop {
+        let candidates: Vec<(i64, i32, String)> = sqlx::query_as(PRIOR_COVERAGE)
+            .bind(d)
+            .bind(g)
+            .bind(revision.try_get::<String, _>("stream")?)
+            .bind(revision.try_get::<Option<i16>, _>("sidechain")?)
+            .bind(revision.try_get::<Option<String>, _>("sidechain_instance_id")?)
+            .bind(revision.try_get::<i32, _>("event_contract_version")?)
+            .bind(start.to_string())
+            .bind(below)
+            .bind(PRIOR_COVERAGE_PAGE)
+            .fetch_all(&mut *conn)
+            .await?;
+        let Some(last) = candidates.last() else {
+            return Ok(None);
+        };
+        below = last.0;
+        let heights: Vec<i32> = candidates.iter().map(|c| c.1).collect();
+        let branch: std::collections::HashMap<i32, String> = sqlx::query_as(
+            "SELECT height,hash FROM projection.chain_members WHERE dataset_id=$1 AND generation=$2 AND height=ANY($3)",
+        )
+        .bind(d)
+        .bind(g)
+        .bind(&heights)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+        if let Some(found) = candidates
+            .iter()
+            .find(|(_, height, hash)| branch.get(height) == Some(hash))
+        {
+            return Ok(Some(found.1));
+        }
+        if candidates.len() < usize::try_from(PRIOR_COVERAGE_PAGE)? {
+            return Ok(None);
+        }
+    }
+}
+
 async fn certify(
     conn: &mut PgConnection,
     d: Uuid,
@@ -636,11 +749,8 @@ async fn certify(
                 result.status = "branch_mismatch".into();
             } else if start <= end {
                 // Resume a certified prefix only when its end still belongs to this branch.
-                let prior:Option<Value>=sqlx::query_scalar("SELECT v.result FROM projection.chain_coverage v JOIN ingest.coverage_revisions c ON c.dataset_id=v.dataset_id AND c.revision_id=v.source_revision WHERE v.dataset_id=$1 AND v.generation=$2 AND c.stream=$3 AND c.sidechain IS NOT DISTINCT FROM $4 AND c.sidechain_instance_id IS NOT DISTINCT FROM $5 AND c.event_contract_version=$6 AND v.result->>'_start'=$7 AND EXISTS(SELECT 1 FROM projection.chain_members m WHERE m.dataset_id=$1 AND m.generation=$2 AND m.hash=v.result->>'_through_hash') ORDER BY v.source_revision DESC LIMIT 1")
-                    .bind(d).bind(g).bind(&stream).bind(r.try_get::<Option<i16>,_>("sidechain")?).bind(r.try_get::<Option<String>,_>("sidechain_instance_id")?).bind(r.try_get::<i32,_>("event_contract_version")?).bind(start.to_string()).fetch_optional(&mut *conn).await?;
-                let resume = prior
-                    .and_then(|p| p["verified_through_height"].as_i64())
-                    .and_then(|h| i32::try_from(h).ok())
+                let resume = prior_through(&mut *conn, d, g, &r, start)
+                    .await?
                     .map_or(start, |h| h.saturating_add(1).min(end.saturating_add(1)));
                 let gap:Option<i32>=sqlx::query_scalar("SELECT n FROM generate_series($3::integer,$4::integer) n LEFT JOIN projection.chain_members m ON m.dataset_id=$1 AND m.generation=$2 AND m.height=n WHERE m.hash IS NULL OR NOT EXISTS(SELECT 1 FROM projection.chain_facts f WHERE f.dataset_id=$1 AND f.generation=$2 AND f.hash=m.hash AND f.kind=$5 AND ($6::smallint IS NULL OR f.slot=$6) AND ($7::text IS NULL OR f.instance_id=$7) AND f.contract=$8 AND f.error IS NULL AND f.event_id<=$9) ORDER BY n LIMIT 1")
                     .bind(d).bind(g).bind(resume).bind(end).bind(kind).bind(r.try_get::<Option<i16>,_>("sidechain")?).bind(r.try_get::<Option<String>,_>("sidechain_instance_id")?).bind(r.try_get::<i32,_>("event_contract_version")?).bind(cut.events).fetch_optional(&mut *conn).await?;
@@ -854,5 +964,222 @@ mod tests {
             "115792089237316195423570985008687907853269984665640564039457584007913129639935"
         );
         assert!(work(&json!("ff")).is_err());
+    }
+}
+
+/// Against a real, migrated PostgreSQL (`PULSE_TEST_DATABASE_URL`, an admin role); skipped when it is unset.
+/// `scripts/verify-local.sh` runs them on its disposable database. Each test works in its own random dataset.
+#[cfg(test)]
+mod db {
+    use super::*;
+    use sqlx::PgPool;
+
+    const ACTIVATION: i32 = 100;
+
+    async fn pool() -> Option<PgPool> {
+        let url = std::env::var("PULSE_TEST_DATABASE_URL").ok()?;
+        Some(PgPool::connect(&url).await.expect("test database"))
+    }
+    fn h(n: i64) -> String {
+        format!("{n:064x}")
+    }
+    async fn dataset(pool: &PgPool) -> Uuid {
+        sqlx::query_scalar("INSERT INTO ingest.datasets(dataset_id,network_id,activation_height,activation_block_hash,initial_node_commit,initial_enforcer_commit,initial_monitor_commit,initial_event_contract_version,capabilities,creation_reason,source_created_at)
+            VALUES(gen_random_uuid(),'test',$1,$2,'x','x','x',1,'{}','test',now()) RETURNING dataset_id")
+            .bind(ACTIVATION).bind(h(ACTIVATION.into())).fetch_one(pool).await.unwrap()
+    }
+    /// Node header at `height` on the test branch (hash `h(height)`, one unit of work per block from the activation).
+    async fn header(pool: &PgPool, d: Uuid, height: i32, chain_work: i64) {
+        sqlx::query("INSERT INTO projection.chain_headers(dataset_id,generation,hash,parent,height,chain_work,block_work,block_time,first_event_id,first_observed_at,last_observed_at)
+            VALUES($1,1,$2,$3,$4,$5,1,now(),1,now(),now())")
+            .bind(d).bind(h(height.into())).bind(h(i64::from(height) - 1)).bind(height).bind(chain_work).execute(pool).await.unwrap();
+    }
+    async fn members(pool: &PgPool, d: Uuid) -> Vec<i32> {
+        sqlx::query_scalar("SELECT height FROM projection.chain_members WHERE dataset_id=$1 AND generation=1 ORDER BY height")
+            .bind(d).fetch_all(pool).await.unwrap()
+    }
+    async fn assess_tip(pool: &PgPool, d: Uuid, state: &mut BranchState, tip: i32) {
+        state.tip_hash = Some(h(tip.into()));
+        state.tip_height = Some(tip);
+        state.evidence_type = Some("tip_observation".into());
+        let mut tx = pool.begin().await.unwrap();
+        assess(&mut tx, d, 1, state).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    async fn cleanup(pool: &PgPool, d: Uuid) {
+        for table in [
+            "projection.chain_coverage",
+            "projection.chain_members",
+            "projection.chain_headers",
+            "ingest.coverage_revisions",
+            "ingest.datasets",
+        ] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE dataset_id=$1"))
+                .bind(d)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_parent_keeps_the_selected_branch() {
+        let Some(pool) = pool().await else { return };
+        let d = dataset(&pool).await;
+        for height in 100..=104 {
+            header(&pool, d, height, i64::from(height - 99)).await;
+        }
+        let mut state = BranchState::awaiting();
+        assess_tip(&pool, d, &mut state, 104).await;
+        assert_eq!(members(&pool, d).await, (100..=104).collect::<Vec<_>>());
+        assert_eq!(
+            (state.status.as_str(), state.checkpoint_status.as_str()),
+            ("resolved", "matched")
+        );
+
+        // The tip's header arrives before its parent's: the branch stays as it was.
+        header(&pool, d, 106, 7).await;
+        assess_tip(&pool, d, &mut state, 106).await;
+        assert_eq!(
+            members(&pool, d).await,
+            (100..=104).collect::<Vec<_>>(),
+            "no wipe while the parent is missing"
+        );
+        assert_eq!(
+            (state.status.as_str(), state.basis.as_str()),
+            ("provisional", "missing_parent")
+        );
+        assert_eq!(state.missing_parent, Some(h(105)));
+        assert_eq!(state.verified_from_height, Some(100));
+
+        // The parent arrives: the walk joins the branch at 104 and extends it.
+        header(&pool, d, 105, 6).await;
+        assess_tip(&pool, d, &mut state, 106).await;
+        assert_eq!(members(&pool, d).await, (100..=106).collect::<Vec<_>>());
+        assert_eq!(
+            (state.status.as_str(), state.missing_parent.as_deref()),
+            ("resolved", None)
+        );
+        assert_eq!(state.verified_from_height, Some(100));
+
+        // A parent that is present but does not add up is not "awaiting": the
+        // branch is replaced and the edge reported, as before.
+        header(&pool, d, 107, 99).await;
+        assess_tip(&pool, d, &mut state, 107).await;
+        assert_eq!(members(&pool, d).await, vec![107]);
+        assert_eq!(
+            (state.status.as_str(), state.basis.as_str()),
+            ("ambiguous", "inconsistent_headers")
+        );
+
+        // Nor is a tip whose header sits at another height than reported, even
+        // with its parent missing.
+        header(&pool, d, 109, 10).await;
+        state.tip_hash = Some(h(109));
+        state.tip_height = Some(110);
+        let mut tx = pool.begin().await.unwrap();
+        assess(&mut tx, d, 1, &mut state).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            (state.status.as_str(), state.basis.as_str()),
+            ("ambiguous", "inconsistent_headers")
+        );
+        cleanup(&pool, d).await;
+    }
+
+    /// The prior-coverage lookup must not depend on chain_members statistics:
+    /// they say one row while the transaction holds thousands (2026-12-02).
+    #[tokio::test]
+    async fn prior_coverage_ignores_stale_member_statistics() {
+        let Some(pool) = pool().await else { return };
+        let d = dataset(&pool).await;
+        // As in production: 17,000 committed coverage results over 10 sidechains,
+        // each with its own `_start`, ending at a member height (for sidechain 3
+        // the newest 400, above 13,000, end on a hash that is not a member: more
+        // than a page of candidates), and 27,000 revisions of other streams.
+        sqlx::query("INSERT INTO ingest.coverage_revisions(revision_id,dataset_id,event_contract_version,source,stream,sidechain,operation,row_data,changed_at)
+            SELECT i,$1,1,'enforcer',CASE WHEN i<=17000 THEN 'block' ELSE 'other' END,(i%10)::smallint,'insert','{}',now() FROM generate_series(1,44000) i")
+            .bind(d).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO projection.chain_coverage SELECT $1,1,i,jsonb_build_object('status','verified','covered_blocks','1','branch_revision','1',
+            'first_gap_height',null,'verified_from_height',0,'_start',(i%10)::text,'verified_through_height',i%13000,
+            '_through_hash',lpad(to_hex(CASE WHEN i%10=3 AND i>13000 THEN 900000+i ELSE i%13000 END),64,'0')) FROM generate_series(1,17000) i")
+            .bind(d).execute(&pool).await.unwrap();
+        // Production's state on 2026-12-02: the heap of chain_members kept the
+        // pages of a whole branch, now free, and one live member on the last page
+        // (a vacuum cannot truncate past it). The statistics say one row, and the
+        // branch inserted again in the transaction fits in the free space, so the
+        // planner still believes one row.
+        let branch = "INSERT INTO projection.chain_members SELECT $1,1,n,lpad(to_hex(n),64,'0') FROM generate_series($2::integer,12999) n";
+        sqlx::query(branch)
+            .bind(d)
+            .bind(0)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for sql in [
+            "UPDATE projection.chain_members SET hash=hash WHERE dataset_id=$1 AND height=0",
+            "DELETE FROM projection.chain_members WHERE dataset_id=$1 AND height>0",
+        ] {
+            sqlx::query(sql).bind(d).execute(&pool).await.unwrap();
+        }
+        sqlx::query("VACUUM projection.chain_members")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for table in [
+            "ingest.coverage_revisions",
+            "projection.chain_coverage",
+            "projection.chain_members",
+        ] {
+            sqlx::query(&format!("ANALYZE {table}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL statement_timeout='5s'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(branch)
+            .bind(d)
+            .bind(1)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        // Revision 3 is the sidechain 3 stream, revision 7 the sidechain 7 one.
+        let revision = |id: i64| {
+            sqlx::query(
+                "SELECT * FROM ingest.coverage_revisions WHERE dataset_id=$1 AND revision_id=$2",
+            )
+            .bind(d)
+            .bind(id)
+        };
+        let three = revision(3).fetch_one(&mut *tx).await.unwrap();
+        let seven = revision(7).fetch_one(&mut *tx).await.unwrap();
+        let started = std::time::Instant::now();
+        let found = (
+            prior_through(&mut tx, d, 1, &three, 3).await.unwrap(),
+            prior_through(&mut tx, d, 1, &seven, 7).await.unwrap(),
+            prior_through(&mut tx, d, 1, &three, 4).await.unwrap(),
+        );
+        let elapsed = started.elapsed();
+        tx.rollback().await.unwrap();
+        cleanup(&pool, d).await;
+        sqlx::query("ANALYZE projection.chain_members")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            found,
+            (Some(12993), Some(3997), None),
+            "sidechain 3: revision 12993, the newest whose end is still a member (second page); sidechain 7: revision 16997; no result for another start"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "three lookups took {elapsed:?}"
+        );
     }
 }
