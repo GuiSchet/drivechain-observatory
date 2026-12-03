@@ -512,8 +512,8 @@ h1 span {
 }
 
 .supporter-link {
-  min-height: 120px;
-  padding: 16px;
+  min-height: 84px;
+  padding: 12px 16px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -535,12 +535,12 @@ h1 span {
   height: auto;
 }
 
-.supporter-logo-libreria {
-  width: 340px;
+.supporter-logo-ismos {
+  width: 150px;
 }
 
 .supporter-logo-b4os {
-  width: 180px;
+  width: 140px;
 }
 
 @keyframes spin {

@@ -8,7 +8,7 @@ export function SiteFooter() {
       <div className="supporter-copy">
         <h2 id="supporters-heading">Made possible by</h2>
         <p>
-          This project is only possible thanks to Librería de Satoshi and B4OS.
+          This project is only possible thanks to ISMOS (formerly Librería de Satoshi) and B4OS.
         </p>
         <p className="footer-links">
           <Link href="/about">About the project</Link>
@@ -19,16 +19,16 @@ export function SiteFooter() {
       <div className="supporter-links">
         <a
           className="supporter-link"
-          href="https://libreriadesatoshi.com/"
+          href="https://ismos.xyz/"
           target="_blank"
           rel="noopener noreferrer"
         >
           <Image
-            className="supporter-logo supporter-logo-libreria"
-            src="/supporters/libreria-de-satoshi.svg"
-            alt="Librería de Satoshi"
-            width={680}
-            height={220}
+            className="supporter-logo supporter-logo-ismos"
+            src="/supporters/ismos.svg"
+            alt="ISMOS"
+            width={300}
+            height={100}
             unoptimized
           />
         </a>
