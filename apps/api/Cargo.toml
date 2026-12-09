@@ -12,6 +12,7 @@ async-stream = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
 futures-core = { workspace = true }
+hex = { workspace = true }
 pulse-domain = { path = "../../crates/domain" }
 pulse-storage = { path = "../../crates/storage" }
 serde = { workspace = true }
