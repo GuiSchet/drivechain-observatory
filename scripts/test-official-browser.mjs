@@ -61,6 +61,12 @@ try {
   const coverage=await api('/api/v1/coverage');
   await page.goto(base+'/learn/how-we-know');
   await page.getByText(`Readings in the last ${coverage.observation_quality.window_hours} hours`).first().waitFor();
+  // The total counts every reading, including those taken while the tip moved (the fixture has one).
+  const quality=coverage.observation_quality, consistency=quality.consistency, count=k=>Number(consistency[k]??0).toLocaleString('en-US');
+  assert(Number(consistency.changed??0)>0,'the fixture has a reading taken while the tip moved');
+  const readings=page.locator('.stat',{hasText:'Readings in the last'});
+  assert.equal(await readings.locator('strong').innerText(),Number(quality.snapshot_groups).toLocaleString('en-US'),'the reading total includes every class');
+  await readings.getByText(`${count('tip_matched')} at a stable tip, ${count('changed')} while the tip moved, ${count('unknown')} unknown`).waitFor();
 
   // Every glossary term links back to a lesson.
   await page.goto(base+'/glossary#ctip');

@@ -50,6 +50,9 @@ export function BlockDetail({ dataset, hash, initial }: { dataset: string; hash:
     return { slot, event: r.event_id, commitment, deposits: bySlot(slot, "deposit"), outcomes: bySlot(slot, "bundle_outcome") };
   }).sort((a, b) => a.slot - b.slot);
   const committed = rows.filter(r => r.commitment), deposits = rows.flatMap(r => r.deposits), outcomes = rows.flatMap(r => r.outcomes);
+  // Only a recorded disconnect proves the block was once on the followed chain; an alternative without one
+  // may have lost a reorganization or never been selected (selection history keeps tips, not every member).
+  const removed = (data?.facts ?? []).some(f => f.kind === "block_disconnected");
   const onTop = block && data?.branch.tip_height != null && block.membership === "selected" ? data.branch.tip_height - block.height : undefined;
   const list = (xs: { slot: number }[]) => xs.map(r => sidechainLabel(r.slot, names)).join(", ");
   const otherRecords = (data?.facts ?? []).filter(f => f.kind !== "block_connected");
@@ -64,7 +67,12 @@ export function BlockDetail({ dataset, hash, initial }: { dataset: string; hash:
     {block && data && <>
       <p className="lede">
         Mined {timeAgo(block.block_time, now)} ({utc(block.block_time)}).{" "}
-        {block.membership !== "selected" ? <>It is <strong>not on the chain we follow</strong>: a reorganization left it behind. It stays on record so it can be inspected.</>
+        {block.membership === "alternative" ? (removed
+            ? <>It is <strong>not on the chain we follow</strong>: the enforcer reported a reorganization removing it. It stays on record so it can be inspected.</>
+            : data.branch.tip_height != null && block.height > data.branch.tip_height
+            ? <>It is <strong>past the tip of the chain we follow</strong>, which ends at block {n(data.branch.tip_height)}: the enforcer has not selected it, at least not yet.</>
+            : <>It is <strong>not on the chain we follow</strong>: either a reorganization left it behind, or it was a competing block that never joined that chain. It stays on record so it can be inspected.</>)
+          : block.membership !== "selected" ? <>We <strong>can&apos;t tell yet</strong> whether it is on the chain we follow, because that chain is not resolved right now. It stays on record so it can be inspected.</>
           : onTop === 0 ? <>It is the <strong>newest block</strong> on the chain we follow.</>
           : onTop != null ? <><strong>{n(onTop)} {onTop === 1 ? "block has" : "blocks have"}</strong> been built on top of it.</> : null}
       </p>

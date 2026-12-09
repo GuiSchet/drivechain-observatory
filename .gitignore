@@ -36,3 +36,6 @@ hostkey-backups/
 
 __pycache__/
 *.pyc
+
+# Private planning and research notes: never publish (they reference local paths and ops inventory).
+/.planning/

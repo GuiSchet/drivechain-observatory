@@ -435,6 +435,13 @@ assert branch['tip_hash']==fixture.HASHES[10] and branch['joint_source_status']=
 assert get('/api/v1/blocks/'+original)['block']['membership']=='alternative'
 assert get('/api/v1/blocks/'+fixture.HASHES[9])['block']['membership']=='selected'
 check('one-block reorg retains old evidence and shares certified ancestor')
+if os.environ.get("PULSE_BROWSER_TESTS")=="1":
+    # No disconnect was reported for the replaced block, so its page must not claim a reorganization removed it;
+    # the header imported during the enforcer outage sits past the followed tip instead.
+    assert get('/api/v1/blocks/'+fixture.HASHES[12])['block']['membership']=='alternative'
+    blocks=[[original,"either a reorganization left it behind, or it was a competing block"],
+            [fixture.HASHES[12],"past the tip of the chain we follow"]]
+    subprocess.run(["node","scripts/test-official-browser-blocks.mjs"],cwd=ROOT,check=True,env={**os.environ,"PULSE_BROWSER_BLOCKS":json.dumps(blocks)})
 # Distinct content for the same immutable block is not silently selected.
 f=writer();f.event('mainchain_block','MainchainBlock',dict(header=fixture.header(10),raw_block='02'),10,source='node');commit(f,10)
 branch=get('/api/v1/status')['branch']
