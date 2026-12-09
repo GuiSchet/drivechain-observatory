@@ -324,8 +324,9 @@ assert column("sidechain","instance_id")==[fixture.INSTANCE] and column("sidecha
 assert len(column("bmm_commitments","height"))==len(pages("/api/v1/bmm/commitments?slot=9&limit=200"))
 assert column("bmm_commitments","committed").count("true")==1
 assert column("bmm_bids","bid_sats")==["18446744073709551615"] and column("bmm_bids","committed_next_block")==[None]
-outcome=column("withdrawals","row").index("outcome")
-assert column("withdrawals","outcome")[outcome]=="Succeeded"
+rows=list(zip(column("withdrawals","row"),column("withdrawals","outcome")))
+outcome=rows.index(("outcome","Succeeded"))
+assert ("outcome","Submitted") in rows,rows
 assert column("withdrawals","m6id_onchain")[outcome]==bytes.fromhex(fixture.BUNDLE_A)[::-1].hex()
 votes=column("withdrawals","row").index("votes")
 assert column("withdrawals","m6id_txid_order")[votes]==fixture.BUNDLE_B and column("withdrawals","votes_needed")[votes]==str(fixture.CONSTANTS["withdrawal_bundle_inclusion_threshold"])

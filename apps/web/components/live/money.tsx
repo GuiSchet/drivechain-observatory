@@ -2,18 +2,19 @@
 import { useNetworkFacts } from "@/components/providers";
 import Link from "next/link";
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { getJson } from "@/lib/api";
 import { apiQuery, object, at, onChainM6id } from "@/lib/protocol";
 import { groupActivity, readingTip } from "@/lib/activity";
 import type { BundleProjection, ProtocolItem, ProtocolPage } from "@/lib/types";
+import { readPages, storedM6id, withdrawalHref } from "@/lib/withdrawals";
 import { blockNumber, declarationOf, depositAddress, formatCoinPair, formatCoins, formatSats, sats, short, sidechainLabel, timeAgo } from "@/lib/explain";
 import { activeSidechains, known, n, observatoryStatus, proofHref, snapshotOf, useCoverageGaps, useNetworkParams, useObservatory, useProtocolPage, useSidechainNames, weakestQuality } from "@/lib/live";
 import { useUnit } from "@/lib/unit";
 import { ConfidenceChip, CopyHash, GoDeeper, LivePanel, Method, Stat } from "@/components/learn/primitives";
 import { ReadingsChart } from "./readings-chart";
 import { ActivityFeed } from "./activity";
-import { useNow } from "./basics";
+import { OlderButton, useNow } from "./basics";
 
 /** "at least N + 1": the enforcer compares votes > threshold. */
 const atLeast = (threshold: number | undefined) => `at least ${n(threshold != null ? threshold + 1 : undefined)}`;
@@ -220,7 +221,7 @@ export function WithdrawalVotes({ slot, projections, technical = false }: { slot
       const projection = projections?.find(p => p.m6id_txid_order === m6id);
       return <VoteCard key={item.id} title={`Withdrawal from ${sidechainLabel(item.slot, names)}`} subtitle={`M6 id ${short(m6id ? onChainM6id(m6id) : "unknown")} · proposed in block ${n(height)}${item.is_current == null ? " · no complete reading of this sidechain's bundles yet" : ""}`}
         votes={votes} threshold={params.withdrawalThreshold} age={projection?.age ?? age} maxAge={params.withdrawalMaxAge} expiryNote={!projection}
-        footer={<><p className="vote-note">{treasury.value_sats ? <>The treasury it would pay from holds {formatSats(treasury.value_sats, unit)}. </> : null}The amounts inside a bundle are not visible on L1 until it is paid. {m6id && <>The M6 id is shown as written in the coinbase vote message (M3), as mining pools show it; reversed, as a transaction id, it reads <span className="hash">{short(m6id)}</span>. </>}{item.evidence[0] && dataset && <Link href={`/datasets/${dataset}/events/${item.evidence[0].event_id}`}>See the evidence →</Link>}</p>
+        footer={<><p className="vote-note">{treasury.value_sats ? <>The treasury it would pay from holds {formatSats(treasury.value_sats, unit)}. </> : null}The amounts inside a bundle are not visible on L1 until it is paid. {m6id && <>The M6 id is shown as written in the coinbase vote message (M3), as mining pools show it; reversed, as a transaction id, it reads <span className="hash">{short(m6id)}</span>. </>}{item.evidence[0] && dataset && <Link href={`/datasets/${dataset}/events/${item.evidence[0].event_id}`}>See the evidence →</Link>}{m6id && withdrawalHref(dataset, m6id) && <> <Link href={withdrawalHref(dataset, m6id)!}>Every change in its votes →</Link></>}</p>
           {projection && <ProjectionNote p={projection} technical={technical}/>}
           <VoteHistory item={item} threshold={params.withdrawalThreshold} showThreshold={technical}/></>}/>;
     })}</div>
@@ -276,18 +277,55 @@ export function DepositStory({ slot, compact = false }: { slot?: number; compact
   </LivePanel>;
 }
 
-/** How one pending bundle's vote count changed between readings; nothing is inferred between them. */
-function VoteHistory({ item, threshold, showThreshold = false }: { item: ProtocolItem; threshold?: number; showThreshold?: boolean }) {
-  const page = useProtocolPage("activity", `kind=bundle&slot=${item.slot}&changes=true&order=block&limit=200`, item.slot != null);
-  const gaps = useCoverageGaps(), dataset = page.data?.context.meta.dataset_id;
-  const points = (page.data?.items ?? []).filter(i => i.entity_id === item.entity_id).flatMap(i => {
-    const votes = at(i.data, "bundle", "vote_count"), tip = readingTip(i);
-    return typeof votes === "number" && tip !== undefined ? [{ x: tip, y: votes, href: i.evidence[0] && dataset ? `/datasets/${dataset}/events/${i.evidence[0].event_id}` : undefined,
-      label: <><strong>{n(votes)} votes</strong> read at tip {n(tip)}</> }] : [];
+/** API pages of one bundle's vote changes read per batch on its own page: 200 each, so 1,000 changes a batch. */
+const FULL_HISTORY_PAGES = 5;
+
+/**
+ * How one bundle's vote count changed between readings; nothing is inferred between them. Read by its entity key,
+ * newest first, so other bundles of the slot do not crowd it out. Consecutive readings with the same count are one
+ * point, drawn at the tip where that count was first read. A card shows the newest page and links to the withdrawal's
+ * own page (`full`), which reads a batch at a time and loads older batches on request, back to the first change.
+ */
+export function VoteHistory({ item, threshold, showThreshold = false, full = false, dataset: pinned }: { item: ProtocolItem; threshold?: number; showThreshold?: boolean; full?: boolean; dataset?: string }) {
+  const key = item.entity_id ?? "";
+  const query = apiQuery({ dataset: pinned, kind: "bundle", key, changes: "true", order: "block", limit: 200 });
+  // The newest page follows the live stream (its key starts with "protocol"), so new votes appear as they are read.
+  const newest = useQuery({
+    queryKey: ["protocol", "activity", "vote-history", query], enabled: !!key,
+    queryFn: ({ signal }) => readPages(`/api/v1/activity?${query}`, 1, undefined, signal),
   });
+  // The full history is read once, a batch at a time, and is not refetched on every stream update: older changes never
+  // change, and refetching every loaded batch would repeat seconds of database work per update. It starts from the
+  // newest change too, so joined with the live page above it has no gap however many changes arrive meanwhile.
+  const historyKey = ["vote-history", query];
+  const history = useInfiniteQuery({
+    queryKey: historyKey, enabled: full && !!key, initialPageParam: "", staleTime: Infinity,
+    queryFn: ({ pageParam, signal }) => readPages(`/api/v1/activity?${query}`, FULL_HISTORY_PAGES, undefined, signal, pageParam || undefined),
+    getNextPageParam: last => last.next,
+  });
+  const gaps = useCoverageGaps(), dataset = newest.data?.context?.meta.dataset_id;
+  const items = [...(newest.data?.items ?? []), ...(full ? (history.data?.pages ?? []).flatMap(b => b.items) : [])];
+  const seen = new Set<string>();
+  const points = items.flatMap(i => {
+    const votes = at(i.data, "bundle", "vote_count"), tip = readingTip(i);
+    if (typeof votes !== "number" || tip === undefined || seen.has(`${tip}:${votes}`)) return [];
+    seen.add(`${tip}:${votes}`);
+    return [{ x: tip, y: votes, href: i.evidence[0] && dataset ? `/datasets/${dataset}/events/${i.evidence[0].event_id}` : undefined,
+      label: <><strong>{n(votes)} votes</strong> first read at tip {n(tip)}</> }];
+  }).sort((a, b) => b.x - a.x);
+  const more = full ? history.hasNextPage : newest.data?.more;
+  if (full && (newest.isPending || history.isPending)) return <p className="live-empty" role="status">Loading the changes in this withdrawal&apos;s votes…</p>;
+  if (full && (newest.isError || history.isError) && !points.length) return <p className="live-empty" role="status">Vote history is unavailable right now. <button type="button" className="text-link" onClick={() => { void newest.refetch(); void history.refetch(); }}>Retry</button></p>;
   if (points.length < 2) return null;
+  const last = points[0], first = points[points.length - 1], page = withdrawalHref(dataset, storedM6id(item));
   // With the threshold drawn the axis must reach it, which flattens small changes; the technical view shows it.
   const line = showThreshold && threshold != null ? { y: threshold + 1, label: `passes at ${n(threshold + 1)}` } : undefined;
-  return <ReadingsChart label="Votes at each reading of this withdrawal" points={points} gaps={gaps} zero={false} reference={line} yFormat={y => n(Math.round(y))}
-    note={<>Votes at each reading, from {n(points[points.length - 1].y)} to {n(points[0].y)}; the axis shows only that range{threshold != null ? ` (it needs more than ${n(threshold)} to pass)` : ""}.</>}/>;
+  const span = <>from {n(first.y)} votes at tip {n(first.x)} to {n(last.y)} at tip {n(last.x)}</>;
+  return <>
+    <ReadingsChart label="Changes in this withdrawal's vote count" points={points} gaps={gaps} zero={false} reference={line} yFormat={y => n(Math.round(y))}
+      note={<>{more
+        ? <>The newest {n(points.length)} changes in the vote count, {span}; older changes are not drawn{full ? " yet" : page ? <> (<Link href={page}>see every change</Link>)</> : null}.</>
+        : <>Every change in the vote count, {span}.</>} Readings that repeat a count are not drawn again. The axis shows only that range{threshold != null ? ` (it needs more than ${n(threshold)} to pass)` : ""}.</>}/>
+    {full && <OlderButton result={history} queryKey={historyKey} label="Load older changes"/>}
+  </>;
 }

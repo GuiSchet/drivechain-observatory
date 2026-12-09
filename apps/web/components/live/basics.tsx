@@ -2,14 +2,35 @@
 import { useNetworkFacts } from "@/components/providers";
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { getBlocks } from "@/lib/api";
+import { useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query";
+import { ApiFailure, getBlocks } from "@/lib/api";
 import { object } from "@/lib/protocol";
 import { formatCoins, formatSats, sats, short, timeAgo } from "@/lib/explain";
 import { activeSidechains, known, n, observatoryStatus, proofHref, snapshotOf, unknownText, useObservatory, useOverview, weakestQuality } from "@/lib/live";
 import { useLiveActivity } from "@/components/providers";
 import { useUnit } from "@/lib/unit";
 import { LivePanel, Stat } from "@/components/learn/primitives";
+
+/** The parts of an infinite query an "older" button needs. */
+type OlderPages = { hasNextPage: boolean; isFetchingNextPage: boolean; isFetchNextPageError: boolean; error: unknown; fetchNextPage: () => Promise<unknown> };
+
+/**
+ * "Show older" for a paged list. A cursor pins the build it was issued in; once the API no longer admits that build it
+ * answers 409, and the list starts again from the newest page. Any other failure says so and offers a retry.
+ */
+export function OlderButton({ result, queryKey, label }: { result: OlderPages; queryKey: QueryKey; label: string }) {
+  const client = useQueryClient();
+  if (result.isFetchNextPageError && result.error instanceof ApiFailure && result.error.status === 409) {
+    return <div className="pagination"><span className="muted">The list changed since it was loaded.</span>
+      <button type="button" onClick={() => { void client.resetQueries({ queryKey }); }}>Reload from the newest</button></div>;
+  }
+  if (!result.hasNextPage) return null;
+  return <div className="pagination">
+    {result.isFetchNextPageError && <span className="muted" role="status">Could not load older entries.</span>}
+    <button type="button" disabled={result.isFetchingNextPage} onClick={() => { void result.fetchNextPage(); }}>
+      {result.isFetchingNextPage ? "Loading…" : result.isFetchNextPageError ? "Retry" : label}</button>
+  </div>;
+}
 
 /** Re-renders every few seconds so relative times stay fresh. */
 export function useNow(interval = 5_000) {
