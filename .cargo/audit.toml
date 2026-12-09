@@ -1,0 +1,14 @@
+# cargo audit configuration.
+#
+# sqlx lists its SQLite and MySQL drivers in Cargo.lock even when, as here,
+# only the Postgres feature is enabled, so their dependencies appear in the
+# lockfile without being compiled. `cargo tree -e normal,build -i <crate>
+# --workspace` prints nothing for each crate ignored below; recheck that
+# before keeping an entry, and remove it once the crate leaves the lockfile.
+[advisories]
+ignore = [
+    # libsqlite3-sys (sqlx-sqlite): C SQLite CVE-2026-119375.
+    "RUSTSEC-2026-0459",
+    # rsa (sqlx-mysql): Marvin timing attack; no fixed release.
+    "RUSTSEC-2023-0071",
+]
