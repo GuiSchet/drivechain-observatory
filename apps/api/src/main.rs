@@ -636,6 +636,26 @@ fn init_tracing() {
 #[cfg(test)]
 mod tests {
     use pulse_domain::StreamCursor;
+    use utoipa::OpenApi as _;
+
+    #[test]
+    fn every_openapi_response_has_a_description() {
+        let doc = super::protocol::extend_openapi(
+            serde_json::to_value(super::ApiDoc::openapi()).expect("serializable OpenAPI"),
+        );
+        let mut checked = 0;
+        for (path, operations) in doc["paths"].as_object().expect("paths") {
+            for (method, operation) in operations.as_object().expect("operations") {
+                for (code, response) in operation["responses"].as_object().into_iter().flatten() {
+                    let description = response["description"].as_str().unwrap_or_default();
+                    assert!(!description.is_empty(), "{method} {path} {code}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 100, "only {checked} responses");
+    }
+
     #[test]
     fn requires_full_scoped_cursor() {
         assert!(StreamCursor::parse("42").is_none());
