@@ -421,7 +421,7 @@ fn dataset_zip(d: &SidechainDataset) -> Result<Vec<u8>, AppError> {
             "description": t.description,
             "rows": t.rows.len(),
             "truncated": t.truncated,
-            "sha256": format!("{:x}", sha2::Sha256::digest(text.as_bytes())),
+            "sha256": hex::encode(sha2::Sha256::digest(text.as_bytes())),
             "columns": t.columns,
         }));
         zip.start_file(name, options).map_err(failed)?;
