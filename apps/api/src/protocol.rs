@@ -77,7 +77,36 @@ pub fn extend_openapi(mut doc: Value) -> Value {
         }
         doc["paths"][format!("/api/v1/{path}")] = definition;
     }
+    describe_responses(&mut doc);
     doc
+}
+
+/// OpenAPI requires a description on every response, and utoipa 6 leaves it
+/// out when the annotation gives none, so fill it with the status's reason
+/// phrase.
+fn describe_responses(doc: &mut Value) {
+    let Some(paths) = doc["paths"].as_object_mut() else {
+        return;
+    };
+    for operation in paths.values_mut().filter_map(Value::as_object_mut) {
+        for responses in operation
+            .values_mut()
+            .filter_map(|op| op["responses"].as_object_mut())
+        {
+            for (code, response) in responses.iter_mut() {
+                let missing = response["description"].as_str().is_none_or(str::is_empty);
+                if missing {
+                    let reason = code
+                        .parse::<u16>()
+                        .ok()
+                        .and_then(|code| StatusCode::from_u16(code).ok())
+                        .and_then(|status| status.canonical_reason())
+                        .unwrap_or("Response");
+                    response["description"] = json!(reason);
+                }
+            }
+        }
+    }
 }
 
 pub fn routes() -> Router<AppState> {
