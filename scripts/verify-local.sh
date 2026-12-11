@@ -37,6 +37,8 @@ compose exec -T postgres psql -U pulse_admin -d drivechain_pulse -v ON_ERROR_STO
 PULSE_DATABASE_URL='postgres://pulse_admin:change-me-admin@127.0.0.1:55433/drivechain_pulse' "$build_dir/debug/pulse-api" migrate-only
 # Block-version dedup, cursor-floor pruning and branch selection, against this migrated database (each test uses its own dataset).
 PULSE_TEST_DATABASE_URL='postgres://pulse_admin:change-me-admin@127.0.0.1:55433/drivechain_pulse' cargo test -p pulse-sync --offline --locked -- retention::db:: chain::db:: --test-threads=1
+# Requests cut off mid-transaction must not leave a pooled connection inside a stray transaction (intermittent 503s).
+PULSE_TEST_DATABASE_URL='postgres://pulse_api:change-me-api@127.0.0.1:55433/drivechain_pulse' cargo test -p pulse-storage --offline --locked -- cancellation::
 PULSE_DATABASE_URL='postgres://pulse_api:change-me-api@127.0.0.1:55433/drivechain_pulse' PULSE_API_BIND="127.0.0.1:$PULSE_TEST_API_PORT" PULSE_CORS_ORIGIN='http://127.0.0.1:13000' "$build_dir/debug/pulse-api" &
 api_pid=$!
 ready=false

@@ -47,12 +47,26 @@ pub async fn ready(pool: &PgPool) -> Result<(), sqlx::Error> {
     .await?;
     Ok(())
 }
-async fn snapshot(pool: &PgPool) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    Ok(tx)
+/// Opens a consistent, read-only view for one response.
+///
+/// SQLx 0.8.6 loses track of a transaction when a BEGIN or COMMIT future is dropped mid-flight (a client that
+/// disconnects drops its request): the connection goes back to the pool inside a stray transaction, and the next
+/// reader on it fails. BEGIN and COMMIT therefore run in their own task, which finishes even if the request is gone;
+/// a transaction whose caller left is rolled back when it drops. Queries between them stay cancellable.
+async fn snapshot(pool: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await
+    })
+    .await
+    .map_err(|error| sqlx::Error::Io(std::io::Error::other(error)))?
+}
+/// Closes a view from [`snapshot`]; see there why the COMMIT runs in its own task.
+async fn finish_snapshot(tx: Transaction<'static, Postgres>) -> Result<(), sqlx::Error> {
+    tokio::spawn(async move { tx.commit().await })
+        .await
+        .map_err(|error| sqlx::Error::Io(std::io::Error::other(error)))?
 }
 async fn dataset(
     tx: &mut Transaction<'_, Postgres>,
@@ -196,7 +210,7 @@ pub async fn meta(pool: &PgPool, symbol: &str, decimals: u8) -> Result<MetaRespo
             decimals,
         },
     };
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(response)
 }
 async fn latest_block(
@@ -398,7 +412,7 @@ async fn status_snapshot(
 pub async fn status(pool: &PgPool, stale: i64) -> Result<StatusResponse, StorageError> {
     let mut tx = snapshot(pool).await?;
     let response = status_snapshot(&mut tx, stale).await?;
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(response)
 }
 pub async fn overview(pool: &PgPool) -> Result<OverviewResponse, StorageError> {
@@ -434,7 +448,7 @@ pub async fn overview(pool: &PgPool) -> Result<OverviewResponse, StorageError> {
         .await?
         .to_string(),
     };
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(response)
 }
 pub async fn sidechains(pool: &PgPool) -> Result<SidechainsResponse, StorageError> {
@@ -468,7 +482,7 @@ pub async fn sidechains(pool: &PgPool) -> Result<SidechainsResponse, StorageErro
         complete: state.is_some_and(|s| s.active_complete),
         sidechains,
     };
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(response)
 }
 pub async fn coverage(pool: &PgPool, stale: i64) -> Result<CoverageResponse, StorageError> {
@@ -553,7 +567,7 @@ pub async fn coverage(pool: &PgPool, stale: i64) -> Result<CoverageResponse, Sto
         observation_quality,
         transition_gaps,
     };
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(response)
 }
 pub async fn auctions(pool: &PgPool, stale: i64) -> Result<BmmAuctionsResponse, StorageError> {
@@ -673,7 +687,7 @@ pub async fn auctions(pool: &PgPool, stale: i64) -> Result<BmmAuctionsResponse, 
     } else if worker.is_none_or(|w| w.state != "healthy") {
         response.state = "stale".to_owned();
     }
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(response)
 }
 pub async fn evidence(
@@ -716,7 +730,7 @@ pub async fn evidence(
         occurrences,
         occurrences_truncated: truncated,
     };
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(response)
 }
 
@@ -769,7 +783,7 @@ pub async fn stream_window(pool: &PgPool) -> Result<StreamWindow, StorageError> 
             .bind(data.dataset_id)
             .fetch_one(&mut *tx)
             .await?;
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(StreamWindow {
         cursor: StreamCursor {
             dataset_id: meta.dataset_id,
@@ -876,5 +890,76 @@ mod tests {
         assert!(is_stale(Some(now - chrono::Duration::seconds(31)), now, 30));
         assert!(is_stale(Some(now + chrono::Duration::seconds(20)), now, 30));
         assert!(!is_stale(Some(now), now, 30));
+    }
+}
+
+/// Against a real PostgreSQL (`PULSE_TEST_DATABASE_URL`); skipped when it is unset.
+#[cfg(test)]
+mod cancellation {
+    use super::*;
+    use std::time::Duration;
+
+    /// A client that disconnects drops its request's future at any point, also inside BEGIN or COMMIT. Every
+    /// connection must go back to the pool outside a transaction; one left inside a stray BEGIN makes the next
+    /// reader's `SET TRANSACTION` fail (the intermittent 503 "there is already a transaction in progress").
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_readers_leave_no_connection_inside_a_transaction() {
+        let Ok(url) = std::env::var("PULSE_TEST_DATABASE_URL") else {
+            return;
+        };
+        let pool = connect(&url, 4).await.unwrap();
+        let mut tasks = Vec::new();
+        for worker in 0..32u64 {
+            let pool = pool.clone();
+            tasks.push(tokio::spawn(async move {
+                for round in 0..200u64 {
+                    let read = async {
+                        let mut tx = snapshot(&pool).await?;
+                        let value: i32 =
+                            sqlx::query_scalar("SELECT 42").fetch_one(&mut *tx).await?;
+                        assert_eq!(value, 42);
+                        finish_snapshot(tx).await
+                    };
+                    // Cut the read short at varying points, as a disconnecting client does.
+                    let cut = Duration::from_micros((worker * 7 + round * 13) % 400);
+                    if let Ok(result) = tokio::time::timeout(cut, read).await {
+                        result.unwrap();
+                    }
+                    // Readiness probes query the pool outside a transaction, as `ready` does.
+                    sqlx::query("SELECT 1").execute(&pool).await.unwrap();
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        // Hold every connection at once, so each is checked: none may still be inside a transaction.
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(pool.acquire().await.unwrap());
+        }
+        for conn in &mut held {
+            let inside = sqlx::query("SAVEPOINT probe")
+                .execute(&mut **conn)
+                .await
+                .is_ok();
+            assert!(
+                !inside,
+                "a connection went back to the pool inside a transaction"
+            );
+        }
+        drop(held);
+        for _ in 0..100 {
+            let mut tx = snapshot(&pool).await.unwrap();
+            let settings: (String, String) = sqlx::query_as(
+                "SELECT current_setting('transaction_isolation'),current_setting('transaction_read_only')",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(settings, ("repeatable read".into(), "on".into()));
+            finish_snapshot(tx).await.unwrap();
+        }
+        pool.close().await;
     }
 }

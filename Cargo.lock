@@ -1338,6 +1338,7 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "thiserror",
+ "tokio",
  "utoipa",
  "uuid",
 ]

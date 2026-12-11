@@ -36,7 +36,7 @@ pub async fn sidechain(
         .fetch_one(&mut *tx)
         .await?;
     let r = records(&mut tx, &c, slot, q.from_height, q.to_height).await?;
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     let confirmed_fees = r.confirmed_fees;
     let tables = vec![
         sidechain_table(r.instances.0, r.proposals.0, r.instances.1 || r.proposals.1),
