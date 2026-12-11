@@ -11,7 +11,7 @@ import { n, useSidechainNames, weakestQuality } from "@/lib/live";
 import { useUnit } from "@/lib/unit";
 import type { ProtocolItem, ProtocolPage } from "@/lib/types";
 import { ConfidenceChip } from "@/components/learn/primitives";
-import { useNow } from "./basics";
+import { OlderButton, useNow } from "./basics";
 
 const lessonFor: Record<string, string> = {
   deposit: "deposits", ctip: "deposits", bundle: "withdrawals", bundle_outcome: "withdrawals",
@@ -67,8 +67,9 @@ function Row({ kind, icon: rowIcon, text, meta }: { kind: string; icon: ReactNod
 export function ActivityFeed({ slot, kind, limit = 20, paged = false, compact = false, changes = true, order = "block", withTreasury = false }: { slot?: number; kind?: string; limit?: number; paged?: boolean; compact?: boolean; changes?: boolean; order?: "block" | "observed"; withTreasury?: boolean }) {
   const names = useSidechainNames(), unit = useUnit(), now = useNow(15_000);
   const key = apiQuery({ slot, kind: withTreasury && kind ? `${kind},ctip` : kind, limit, order, changes: changes ? "true" : undefined });
+  const feedKey = ["protocol", "activity", "feed", key];
   const result = useInfiniteQuery({
-    queryKey: ["protocol", "activity", "feed", key], initialPageParam: "",
+    queryKey: feedKey, initialPageParam: "",
     queryFn: ({ pageParam, signal }) => getJson<ProtocolPage>(`/api/v1/activity?${key}${pageParam ? `&cursor=${encodeURIComponent(pageParam)}` : ""}`, undefined, signal),
     getNextPageParam: page => page.next_cursor ?? undefined,
   });
@@ -113,6 +114,6 @@ export function ActivityFeed({ slot, kind, limit = 20, paged = false, compact = 
       return <Row key={entry.key} kind={item.kind} icon={icon(item)} text={text}
         meta={<><When item={item} now={now} log={!changes}/>{links(item, [item], reading && <Link href={reading}>Treasury reading</Link>)}</>}/>;
     })}</ol>
-    {paged && result.hasNextPage && <div className="pagination"><button disabled={result.isFetchingNextPage} onClick={() => { void result.fetchNextPage(); }}>{result.isFetchingNextPage ? "Loading…" : "Show older activity"}</button></div>}
+    {paged && <OlderButton result={result} queryKey={feedKey} label="Show older activity"/>}
   </>;
 }

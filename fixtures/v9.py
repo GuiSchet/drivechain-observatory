@@ -25,7 +25,8 @@ desc = b"\0" + bytes([len(TITLE)]) + TITLE.encode() + DESCRIPTION.encode() + byt
 RAW_DESCRIPTION = (bytes([len(desc)]) + desc).hex()
 DESCRIPTION_HASH = hashlib.sha256(hashlib.sha256(desc).digest()).digest()[::-1].hex()
 DECLARATION = {"declaration": {"V0": {"title": TITLE, "description": DESCRIPTION, "hash_id_1": "11"*32, "hash_id_2": "22"*20}}}
-BUNDLE_A, BUNDLE_B = "aa"*32, "bb"*32
+# Not palindromes byte-wise, so an id shown in the wrong byte order (M3 versus transaction id) cannot pass for the right one.
+BUNDLE_A, BUNDLE_B = "a1"*31+"a2", "b1"*31+"b2"
 COMMITMENT = "cc"*32
 
 def lit(s):
@@ -143,7 +144,8 @@ def fixture():
         f.event("mainchain_block","MainchainBlock",dict(header=header(n),raw_block="00"),n,source="node")
         if n>=4:
             events=[]
-            if n==5:events=[{"event":{"Deposit":dict(sequence_number=0,outpoint=dict(txid=DEPOSIT_TXID,vout=0),address="abcd",value_sats=1000)}}]
+            # Bundle A is put up for a vote at 5 and paid at 6: its page must show both, not only the latest outcome.
+            if n==5:events=[{"event":{"Deposit":dict(sequence_number=0,outpoint=dict(txid=DEPOSIT_TXID,vout=0),address="abcd",value_sats=1000)}},{"event":{"WithdrawalBundle":dict(m6id=BUNDLE_A,state={"Submitted":{}})}}]
             if n==6:events=[{"event":{"WithdrawalBundle":dict(m6id=BUNDLE_A,state={"Succeeded":dict(sequence_number=1,transaction=WITHDRAW_TX)})}}]
             f.event("block_connected","BlockConnected",dict(header=official_header(n),sidechain_number=9,bmm_commitment=COMMITMENT if n==5 else None,events=events),n,slot=9)
     a=dict(sidechain_number=9,raw_description=RAW_DESCRIPTION,description_hash=DESCRIPTION_HASH,vote_count=3,proposal_height=ACTIVATION+1,activation_height=ACTIVATION+4,declaration=DECLARATION)

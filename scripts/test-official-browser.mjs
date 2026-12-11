@@ -168,6 +168,40 @@ try {
   // The paid withdrawal's payout transaction is the id of the transaction the enforcer reported.
   const payout=stats.treasury.steps.find(s=>s.change==='withdrawal').txid;
   await page.locator(`.data-table [title="${payout}"]`).waitFor();
+  // Each bundle has its own page, linked from the table by its M6 id in M3 (coinbase) byte order. The fixture ids are
+  // not byte palindromes, so the transaction-id order would fail here.
+  const m3=hex=>Buffer.from(hex,'hex').reverse().toString('hex');
+  const outcomes=(await api('/api/v1/activity?kind=bundle_outcome&slot=9&order=block&limit=200')).items;
+  const paidOutcome=outcomes.find(i=>i.data.state.Succeeded), submitted=outcomes.find(i=>i.data.state.Submitted&&i.data.m6id===paidOutcome.data.m6id);
+  assert(submitted&&submitted.height<paidOutcome.height&&m3(paidOutcome.data.m6id)!==paidOutcome.data.m6id,'fixture: bundle A is submitted, then paid, with a non-palindromic id');
+  const pagePath=`/datasets/${meta.dataset.dataset_id}/withdrawals/${m3(paidOutcome.data.m6id)}`;
+  const tableLink=page.locator(`.data-table a[title="${m3(paidOutcome.data.m6id)}"]`);
+  assert(await tableLink.getAttribute('href')===pagePath,'the table links the M3-order id');
+  await tableLink.click();
+  await page.waitForURL('**'+pagePath);
+  await page.getByRole('heading',{name:/^Withdrawal from /}).waitFor();
+  // The latest-only bundle list keeps just the payout; the page reads every outcome, so the vote stage is there too.
+  await page.getByRole('heading',{name:`Proposed in block ${submitted.height.toLocaleString('en-US')}`}).waitFor();
+  await page.getByText(`Put up for a vote in block ${submitted.height.toLocaleString('en-US')}`).waitFor();
+  await page.getByText(`Paid out in block ${paidOutcome.height.toLocaleString('en-US')}`).waitFor();
+  // Stages read in the order they were recorded: the vote before the payout.
+  const stageTexts=await page.locator('.activity-feed .activity-body > p').allTextContents();
+  const voteAt=stageTexts.findIndex(t=>t.startsWith('Put up for a vote')), paidAt=stageTexts.findIndex(t=>t.startsWith('Paid out'));
+  assert(voteAt>=0&&paidAt>voteAt,'stages in recorded order: '+JSON.stringify(stageTexts));
+  await page.locator(`.activity-feed [title="${payout}"]`).waitFor();
+  // A pending bundle's page carries its projection, as the sidechain page does.
+  const pending=stats.withdrawals.pending[0];
+  await page.goto(`${base}/datasets/${meta.dataset.dataset_id}/withdrawals/${pending.m6id_onchain}`);
+  await page.getByRole('heading',{name:'Votes so far'}).waitFor();
+  await page.getByText(`It needs ${pending.needed.toLocaleString('en-US')} more votes`).first().waitFor();
+  // Search returns a pending bundle as an observation; it still links to the withdrawal's page.
+  await page.goto(`${base}/search?q=${pending.m6id_onchain}`);
+  const searchLink=page.getByRole('link',{name:'Withdrawal page'}).first();
+  await searchLink.waitFor();
+  assert(await searchLink.getAttribute('href')===`/datasets/${meta.dataset.dataset_id}/withdrawals/${pending.m6id_onchain}`,'search links the pending withdrawal');
+  // An id with no record says so instead of showing an empty page.
+  await page.goto(`${base}/datasets/${meta.dataset.dataset_id}/withdrawals/${'cd'.repeat(32)}`);
+  await page.getByText('No withdrawal with this id is recorded on the chain we follow.').waitFor();
   await page.goto(base+'/sidechains');
   await page.locator('.data-table',{hasText:'BMM, 144 blocks'}).waitFor();
   await page.getByRole('button',{name:'Guided'}).click();
@@ -175,7 +209,7 @@ try {
 
   // Lessons and both views fit a phone screen.
   await page.setViewportSize({width:390,height:844});
-  for(const path of ['/','/learn/slots','/learn/deposits','/sidechains','/live?view=tech','/sidechains/9?view=tech','/sidechains?view=tech']){
+  for(const path of ['/','/learn/slots','/learn/deposits','/sidechains','/live?view=tech','/sidechains/9?view=tech','/sidechains?view=tech',`/datasets/${meta.dataset.dataset_id}/withdrawals/${pending.m6id_onchain}`]){
     await page.goto(base+path);
     await page.locator('main').first().waitFor();
     // Name the text that sticks out, so a failure on another machine's fonts can be read from the log.
@@ -195,5 +229,5 @@ try {
   }
   await page.screenshot({path:artifacts+'/mobile-sidechains.png',fullPage:true});
   assert.deepEqual(errors,[]);
-  console.log('PASS official-source browser: learning path, observed parameters, exact u64, treasury, coverage, proof pages, redirects, mobile');
+  console.log('PASS official-source browser: learning path, observed parameters, exact u64, treasury, coverage, proof pages, withdrawal pages, redirects, mobile');
 } finally {if(browser)await browser.close();web.kill('SIGTERM');await new Promise(resolve=>web.once('exit',resolve));}

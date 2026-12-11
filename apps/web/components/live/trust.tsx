@@ -110,7 +110,7 @@ function DatasetContents() {
 /** Everything recorded for one slot, as one download. */
 export function SidechainDownload({ slot, name }: { slot: number; name: string }) {
   return <LivePanel title={`Take ${name}'s data with you`}>
-    <p className="live-lede">Everything this site records for slot #{slot}, complete from the start of the network, in files any spreadsheet opens.</p>
+    <p className="live-lede">Everything this site records for slot #{slot}, in files any spreadsheet opens. Block records start at activation; readings start when the monitor began reading them, and gaps are listed in the coverage report.</p>
     <ul className="download-list"><DatasetLinks slot={slot} label={`All of ${name}'s records`}/></ul>
     <DatasetContents/>
   </LivePanel>;

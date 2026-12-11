@@ -7,12 +7,15 @@ import { blockNumber, describeActivity, formatSats, sidechainLabel, timeAgo } fr
 import { activeSidechains, useObservatory, useSidechainNames } from "@/lib/live";
 import { useUnit } from "@/lib/unit";
 import type { ProtocolItem, ProtocolPage } from "@/lib/types";
+import { storedM6id, withdrawalHref } from "@/lib/withdrawals";
 import { ConfidenceChip, GoDeeper } from "@/components/learn/primitives";
 import { useNow } from "@/components/live/basics";
 
 // What a block page already explains in full: shown there, not repeated here.
 const blockParts = new Set(["slot_block", "bmm_commitment", "tip", "chain_tip", "mainchain_transition", "block_connected", "block_disconnected"]);
 const bidKinds = new Set(["bid", "auction", "auction_sample"]);
+// Search returns facts: a pending bundle is a `bundle_observation`, its block records `bundle_outcome`.
+const withdrawalKinds = new Set(["bundle", "bundle_observation", "bundle_outcome"]);
 
 export function SearchResults({ q }: { q: string }) {
   const names = useSidechainNames(), unit = useUnit(), now = useNow(30_000);
@@ -43,6 +46,7 @@ export function SearchResults({ q }: { q: string }) {
         <p>{describeActivity(item, names, unit)}</p>
         <div className="activity-meta"><span>{item.height != null ? blockNumber(item.height) : "a reading of current state"} · {timeAgo(item.block_time ?? item.observed_at, now)}</span><ConfidenceChip quality={item.quality}/>
           {proof(item) && <Link href={proof(item)!}>Evidence</Link>}
+          {withdrawalKinds.has(item.kind) && withdrawalHref(dataset, storedM6id(item)) && <Link href={withdrawalHref(dataset, storedM6id(item))!}>Withdrawal page</Link>}
           {item.slot != null && <Link href={`/sidechains/${item.slot}`}>Sidechain page</Link>}</div>
       </div></li>)}</ol>
     </>}

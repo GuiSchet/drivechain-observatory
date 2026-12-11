@@ -4,10 +4,11 @@ import { getJson } from "./api";
 import type { NetworkStats, SidechainStats } from "./types";
 
 // Keys start with "protocol" so the live stream refreshes them.
-export function useSidechainStats(slot: number | undefined, window: 144 | 1008 = 144) {
+// A dataset pins the figures to one dataset, as a permalink does; without it the API reads its active one.
+export function useSidechainStats(slot: number | undefined, window: 144 | 1008 = 144, dataset?: string) {
   return useQuery({
-    queryKey: ["protocol", "stats", slot, window], enabled: slot != null,
-    queryFn: ({ signal }) => getJson<SidechainStats>(`/api/v1/sidechains/${slot}/stats?window_blocks=${window}`, undefined, signal),
+    queryKey: ["protocol", "stats", slot, window, dataset ?? null], enabled: slot != null,
+    queryFn: ({ signal }) => getJson<SidechainStats>(`/api/v1/sidechains/${slot}/stats?window_blocks=${window}${dataset ? `&dataset=${encodeURIComponent(dataset)}` : ""}`, undefined, signal),
   });
 }
 export function useNetworkStats(window: 144 | 1008 | 2016 = 144) {
