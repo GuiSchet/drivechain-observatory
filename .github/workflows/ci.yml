@@ -35,6 +35,11 @@ jobs:
           npm --prefix apps/web ci
           npm --prefix apps/web run typecheck
           npm --prefix apps/web run build
+      # The web types come from the API's OpenAPI; an API change must ship with them regenerated.
+      - name: Web API types match the API's OpenAPI
+        run: |
+          npm --prefix apps/web run generate:api
+          git diff --exit-code -- apps/web/lib/generated-api.ts || { echo '::error::apps/web/lib/generated-api.ts is out of date: run npm --prefix apps/web run generate:api'; exit 1; }
       # The runner image ships Google Chrome; only the pinned Playwright
       # library is installed, outside the web app's dependencies.
       - name: Browser driver
