@@ -1,8 +1,8 @@
 "use client";
 import { useNetworkFacts } from "@/components/providers";
 import Link from "next/link";
-import { useState } from "react";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getJson } from "@/lib/api";
 import { apiQuery, object, at, onChainM6id } from "@/lib/protocol";
 import { groupActivity, readingTip } from "@/lib/activity";
@@ -303,6 +303,16 @@ export function VoteHistory({ item, threshold, showThreshold = false, full = fal
     queryFn: ({ pageParam, signal }) => readPages(`/api/v1/activity?${query}`, FULL_HISTORY_PAGES, undefined, signal, pageParam || undefined),
     getNextPageParam: last => last.next,
   });
+  // The two must overlap. If more changes arrived since the history was read than the live page holds, the oldest
+  // live change is newer than the newest one read, and the changes between them are in neither: read the history again.
+  const client = useQueryClient();
+  const liveItems = newest.data?.items ?? [], liveOldest = liveItems.length ? readingTip(liveItems[liveItems.length - 1]) : undefined;
+  const readNewest = history.data?.pages[0]?.items[0], historyNewest = readNewest ? readingTip(readNewest) : undefined;
+  const gap = full && !!newest.data?.more && liveOldest !== undefined && historyNewest !== undefined && liveOldest > historyNewest;
+  useEffect(() => {
+    if (gap) void client.resetQueries({ queryKey: historyKey });
+    // historyKey is rebuilt each render from `query`, which is the real dependency.
+  }, [gap, client, query]);
   const gaps = useCoverageGaps(), dataset = newest.data?.context?.meta.dataset_id;
   const items = [...(newest.data?.items ?? []), ...(full ? (history.data?.pages ?? []).flatMap(b => b.items) : [])];
   const seen = new Set<string>();
