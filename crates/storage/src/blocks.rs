@@ -201,7 +201,7 @@ pub async fn blocks(pool: &PgPool, q: BlocksQuery) -> Result<BlocksResponse, Sto
     } else {
         None
     };
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(BlocksResponse {
         meta,
         branch,
@@ -238,7 +238,7 @@ pub async fn block(
     facts.truncate(200);
     let observations_truncated = observations.len() > 200;
     observations.truncate(200);
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(BlockResponse {
         meta,
         branch,

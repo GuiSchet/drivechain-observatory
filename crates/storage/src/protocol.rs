@@ -341,7 +341,7 @@ pub async fn observatory(
     let mut observations = rows.into_iter().map(item).collect::<Result<Vec<_>, _>>()?;
     membership(&mut tx, &c, &mut observations).await?;
     let state = state.filter(|_| matches!(c.state.as_str(), "available" | "partial"));
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(ObservatoryResponse {
         context: c,
         state: state.unwrap_or_else(|| json!({})),
@@ -366,7 +366,7 @@ pub async fn summary(pool: &PgPool, q: SummaryQuery) -> Result<SummaryResponse, 
         .anchor_height
         .filter(|_| matches!(c.state.as_str(), "available" | "partial"));
     let Some(anchor) = anchor else {
-        tx.commit().await?;
+        finish_snapshot(tx).await?;
         return Ok(SummaryResponse {
             context: c,
             window: None,
@@ -424,7 +424,7 @@ pub async fn summary(pool: &PgPool, q: SummaryQuery) -> Result<SummaryResponse, 
         .bind(d.dataset_id).bind(g)
         .bind(c.source_event_cut.as_ref().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0))
         .bind(from_height).bind(anchor).fetch_one(&mut *tx).await?;
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(SummaryResponse {
         window: Some(SummaryWindow {
             hours,
@@ -526,7 +526,7 @@ async fn list_bounded(
     } else {
         None
     };
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(ProtocolPage {
         context: c,
         items,

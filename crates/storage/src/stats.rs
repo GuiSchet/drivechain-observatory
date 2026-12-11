@@ -88,7 +88,7 @@ pub async fn sidechain(
     )
     .await?;
     let state = protocol::current_state(&mut tx, &c).await?;
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     if let Some(state) = &state {
         for i in &mut latest_bundles {
             i.is_current = protocol::current_of(state, i);
@@ -841,7 +841,7 @@ pub async fn network(pool: &PgPool, q: NetworkQuery) -> Result<NetworkResponse, 
             }
         }
     }
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     // The extra block only supplies the first interval.
     series.truncate(window as usize);
     let (interval_mean_seconds, interval_median_seconds, hashrate_hps) = pace(&series);

@@ -156,7 +156,7 @@ pub async fn list(
     } else {
         None
     };
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(ProtocolPage {
         context: c,
         items,

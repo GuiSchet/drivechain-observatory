@@ -120,7 +120,7 @@ pub async fn metrics(pool: &PgPool, q: BmmQuery) -> Result<BmmMetricsResponse, S
             cells,
         });
     }
-    tx.commit().await?;
+    finish_snapshot(tx).await?;
     Ok(BmmMetricsResponse {
         context: c,
         window_blocks: window,
