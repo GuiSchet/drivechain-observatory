@@ -406,6 +406,12 @@ branch=get("/api/v1/status")["branch"]
 assert branch["status"]=="resolved" and branch["joint_source_status"]=="matched",branch
 assert get("/api/v1/blocks/"+fixture.HASHES[11])["block"]["membership"]=="selected"
 check("an enforcer tip ahead of the node header keeps the selected branch")
+# Runs, their workers and the extractor status are read every cycle but written only when the monitor changed them.
+rows=lambda:[sql("postgres",f"SELECT {key},ctid,xmin,xmax FROM ingest.{table} ORDER BY 1,2") for table,key in
+    [("extractor_runs","run_id"),("worker_status","run_id||worker"),("extractor_status","source")]]
+settle();before=rows();sync();sync()
+assert all(before) and rows()==before,(before,rows())
+check("a cycle with nothing new rewrites no run, worker or status row")
 # Enforcer stream can be stopped while node data is imported.
 sql("monitor_fixture",f"UPDATE extractor_run SET status='failed',finished_at=now(),finish_reason='test offline' WHERE run_id='{RUN}'")
 f=writer();f.event("mainchain_block","MainchainBlock",dict(header=fixture.header(12),raw_block="00"),12,source="node");f.tip(12,source="node");commit(f,11)
@@ -463,9 +469,12 @@ settle()
 check("a row committed behind the import cursor stops sync loudly")
 # Rewriting an already imported monitor row is detected and recorded.
 def tampered(stream,change,restore):
+    audited="SELECT stream,next_id FROM ops.import_audit ORDER BY stream"
+    before=sql("postgres",audited)
     sql("monitor_fixture",change)
     p=sync(fail=True)
     assert "content differs" in p.stdout+p.stderr and stream in p.stdout+p.stderr,p.stdout+p.stderr
+    assert sql("postgres",audited)==before,"an audit that fails must not advance"
     sql("monitor_fixture",restore);settle()
 first_event=sql("monitor_fixture","SELECT min(id) FROM event")
 tampered("source_events",f"UPDATE event SET envelope_sha256=sha256('x') WHERE id={first_event}",
