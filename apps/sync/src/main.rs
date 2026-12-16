@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -217,7 +218,7 @@ struct SourceCoverageRevision {
     changed_at: DateTime<Utc>,
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug, PartialEq, FromRow)]
 struct SourceExtractorStatus {
     dataset_id: Uuid,
     source: String,
@@ -638,7 +639,44 @@ async fn sync_runs(source: &PgPool, destination: &PgPool, dataset_id: Uuid) -> R
     .await
     .context("reading extractor runs")?;
     let mut transaction = destination.begin().await?;
+    import_runs(&mut transaction, dataset_id, runs).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Writes only the runs that are new or changed. Nearly every run finished long
+/// ago, and upserting them all every cycle was most of the database's writes.
+/// The comparison is a read because `ON CONFLICT DO UPDATE ... WHERE` locks, and
+/// so writes, even the rows it leaves alone.
+async fn import_runs(
+    transaction: &mut PgConnection,
+    dataset_id: Uuid,
+    runs: Vec<SourceRun>,
+) -> Result<()> {
+    type Mutable = (String, i64, Option<DateTime<Utc>>, Option<String>);
+    let imported: HashMap<Uuid, Mutable> =
+        sqlx::query_as::<_, (Uuid, String, i64, Option<DateTime<Utc>>, Option<String>)>(
+            "SELECT run_id,status,last_capture_seq,finished_at,finish_reason \
+               FROM ingest.extractor_runs WHERE dataset_id=$1",
+        )
+        .bind(dataset_id)
+        .fetch_all(&mut *transaction)
+        .await?
+        .into_iter()
+        .map(|(run, status, seq, finished, reason)| (run, (status, seq, finished, reason)))
+        .collect();
     for run in runs {
+        let unchanged = imported
+            .get(&run.run_id)
+            .is_some_and(|(status, seq, finished, reason)| {
+                *status == run.status
+                    && *seq == run.last_capture_seq
+                    && *finished == run.finished_at
+                    && *reason == run.finish_reason
+            });
+        if unchanged {
+            continue;
+        }
         sqlx::query(
             "INSERT INTO ingest.extractor_runs \
                 (run_id, dataset_id, source, node_commit, enforcer_commit, monitor_commit, \
@@ -668,7 +706,6 @@ async fn sync_runs(source: &PgPool, destination: &PgPool, dataset_id: Uuid) -> R
         .execute(&mut *transaction)
         .await?;
     }
-    transaction.commit().await?;
     Ok(())
 }
 
@@ -1351,7 +1388,7 @@ async fn sync_sidechain_instances(
     Ok(())
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug, PartialEq, FromRow)]
 struct SourceWorker {
     run_id: Uuid,
     worker: String,
@@ -1387,15 +1424,54 @@ async fn sync_extractor_status(
             .chain(workers.iter().map(|worker| worker.run_id)),
     )
     .await?;
+    let mut changed = import_extractor_status(
+        &mut tx,
+        dataset_id,
+        statuses
+            .into_iter()
+            .filter(|status| known.contains(&status.run_id))
+            .collect(),
+    )
+    .await?;
+    changed |= import_worker_status(
+        &mut tx,
+        dataset_id,
+        workers
+            .into_iter()
+            .filter(|worker| known.contains(&worker.run_id))
+            .collect(),
+    )
+    .await?;
+    if changed {
+        append_update(&mut tx, dataset_id, None, json!(["status", "bmm", "meta"])).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Writes the statuses that differ from the imported ones, as `import_runs`
+/// does, and reports whether readers should hear about it: a new run or another
+/// error, not a tip or a timestamp that moved.
+async fn import_extractor_status(
+    tx: &mut PgConnection,
+    dataset_id: Uuid,
+    statuses: Vec<SourceExtractorStatus>,
+) -> Result<bool> {
+    let imported = sqlx::query_as::<_, SourceExtractorStatus>(
+        "SELECT dataset_id,source,run_id,last_tip_hash,last_tip_height,last_error,source_updated_at AS updated_at
+         FROM ingest.extractor_status WHERE dataset_id=$1",
+    )
+    .bind(dataset_id)
+    .fetch_all(&mut *tx)
+    .await?;
     let mut changed = false;
-    for status in statuses
-        .into_iter()
-        .filter(|status| known.contains(&status.run_id))
-    {
-        let old: Option<(Uuid, Option<String>)> = sqlx::query_as(
-            "SELECT run_id, last_error FROM ingest.extractor_status WHERE dataset_id=$1 AND source=$2")
-            .bind(dataset_id).bind(&status.source).fetch_optional(&mut *tx).await?;
-        changed |= old != Some((status.run_id, status.last_error.clone()));
+    for status in statuses {
+        let old = imported.iter().find(|old| old.source == status.source);
+        if old == Some(&status) {
+            continue;
+        }
+        changed |= old
+            .is_none_or(|old| old.run_id != status.run_id || old.last_error != status.last_error);
         sqlx::query("INSERT INTO ingest.extractor_status
             (dataset_id,source,run_id,last_tip_hash,last_tip_height,last_error,source_updated_at)
             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (dataset_id,source) DO UPDATE SET
@@ -1404,19 +1480,38 @@ async fn sync_extractor_status(
             .bind(status.dataset_id).bind(&status.source).bind(status.run_id).bind(status.last_tip_hash)
             .bind(status.last_tip_height).bind(status.last_error).bind(status.updated_at).execute(&mut *tx).await?;
     }
-    for worker in workers
-        .into_iter()
-        .filter(|worker| known.contains(&worker.run_id))
-    {
-        let old: Option<(i32, Option<String>, bool)> = sqlx::query_as(
-            "SELECT consecutive_failures,last_error,last_success_at IS NOT NULL FROM ingest.worker_status WHERE run_id=$1 AND worker=$2")
-            .bind(worker.run_id).bind(&worker.worker).fetch_optional(&mut *tx).await?;
-        changed |= old
-            != Some((
-                worker.consecutive_failures,
-                worker.last_error.clone(),
-                worker.last_success_at.is_some(),
-            ));
+    Ok(changed)
+}
+
+/// Writes the worker rows that differ from the imported ones, as `import_runs`
+/// does, and reports whether readers should hear about it: a new worker, a first
+/// success, or another failure count or error, not a later success.
+async fn import_worker_status(
+    tx: &mut PgConnection,
+    dataset_id: Uuid,
+    workers: Vec<SourceWorker>,
+) -> Result<bool> {
+    let imported: HashMap<(Uuid, String), SourceWorker> = sqlx::query_as::<_, SourceWorker>(
+        "SELECT w.run_id,w.worker,w.consecutive_failures,w.last_error,w.last_success_at,w.last_failure_at,w.source_updated_at AS updated_at
+         FROM ingest.worker_status w JOIN ingest.extractor_runs r USING(run_id) WHERE r.dataset_id=$1",
+    )
+    .bind(dataset_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|worker| ((worker.run_id, worker.worker.clone()), worker))
+    .collect();
+    let mut changed = false;
+    for worker in workers {
+        let old = imported.get(&(worker.run_id, worker.worker.clone()));
+        if old == Some(&worker) {
+            continue;
+        }
+        changed |= old.is_none_or(|old| {
+            old.consecutive_failures != worker.consecutive_failures
+                || old.last_error != worker.last_error
+                || old.last_success_at.is_some() != worker.last_success_at.is_some()
+        });
         sqlx::query("INSERT INTO ingest.worker_status
             (run_id,worker,consecutive_failures,last_error,last_success_at,last_failure_at,source_updated_at)
             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (run_id,worker) DO UPDATE SET
@@ -1425,11 +1520,7 @@ async fn sync_extractor_status(
             .bind(worker.run_id).bind(worker.worker).bind(worker.consecutive_failures).bind(worker.last_error)
             .bind(worker.last_success_at).bind(worker.last_failure_at).bind(worker.updated_at).execute(&mut *tx).await?;
     }
-    if changed {
-        append_update(&mut tx, dataset_id, None, json!(["status", "bmm", "meta"])).await?;
-    }
-    tx.commit().await?;
-    Ok(())
+    Ok(changed)
 }
 
 async fn check_continuity(
@@ -1648,23 +1739,23 @@ async fn audit_imported_content(
     destination: &mut PgConnection,
     dataset: Uuid,
 ) -> Result<()> {
+    // Saved together once every window matches, in one write instead of two per
+    // stream. A window that differs stops the cycle before any of them advance.
+    let mut audited = Vec::new();
     for (index, audit) in AUDITS.iter().enumerate() {
         let key = format!("{}#{index}", audit.stream);
         let imported_through = cursor(destination, dataset, audit.stream).await?;
         if imported_through == 0 {
             continue;
         }
-        let next: i64 = sqlx::query_scalar(
-            "INSERT INTO ops.import_audit(dataset_id,stream) VALUES($1,$2)
-             ON CONFLICT(dataset_id,stream) DO UPDATE SET next_id=ops.import_audit.next_id
-             RETURNING next_id",
+        let next: Option<i64> = sqlx::query_scalar(
+            "SELECT next_id FROM ops.import_audit WHERE dataset_id=$1 AND stream=$2",
         )
         .bind(dataset)
         .bind(&key)
-        .fetch_one(&mut *destination)
+        .fetch_optional(&mut *destination)
         .await?;
-        let first = if next > imported_through { 1 } else { next };
-        let last = (first + AUDIT_WINDOW - 1).min(imported_through);
+        let (first, last) = audit_window(next.unwrap_or(1), imported_through);
         let expected: Option<String> = sqlx::query_scalar(audit.source)
             .bind(dataset)
             .bind(first)
@@ -1697,13 +1788,37 @@ async fn audit_imported_content(
                 audit.stream
             )));
         }
-        sqlx::query("UPDATE ops.import_audit SET next_id=$3 WHERE dataset_id=$1 AND stream=$2")
-            .bind(dataset)
-            .bind(&key)
-            .bind(last + 1)
-            .execute(&mut *destination)
-            .await?;
+        audited.push((key, last + 1));
     }
+    save_audit_progress(destination, dataset, audited).await
+}
+
+/// The next ids to compare: from where the last audit stopped, or from the
+/// start once the imported range was covered.
+fn audit_window(next: i64, imported_through: i64) -> (i64, i64) {
+    let first = if next > imported_through { 1 } else { next };
+    (first, (first + AUDIT_WINDOW - 1).min(imported_through))
+}
+
+async fn save_audit_progress(
+    destination: &mut PgConnection,
+    dataset: Uuid,
+    audited: Vec<(String, i64)>,
+) -> Result<()> {
+    if audited.is_empty() {
+        return Ok(());
+    }
+    let (streams, next_ids): (Vec<String>, Vec<i64>) = audited.into_iter().unzip();
+    sqlx::query(
+        "INSERT INTO ops.import_audit(dataset_id,stream,next_id)
+         SELECT $1,a.stream,a.next_id FROM unnest($2::text[],$3::bigint[]) AS a(stream,next_id)
+         ON CONFLICT(dataset_id,stream) DO UPDATE SET next_id=EXCLUDED.next_id",
+    )
+    .bind(dataset)
+    .bind(&streams)
+    .bind(&next_ids)
+    .execute(&mut *destination)
+    .await?;
     Ok(())
 }
 
@@ -1843,7 +1958,16 @@ fn init_tracing() {
 
 #[cfg(test)]
 mod tests {
-    use super::importable_prefix;
+    use super::{AUDIT_WINDOW, audit_window, importable_prefix};
+
+    #[test]
+    fn the_audit_window_rotates_over_the_imported_range() {
+        let end = AUDIT_WINDOW + 500;
+        assert_eq!(audit_window(1, end), (1, AUDIT_WINDOW));
+        assert_eq!(audit_window(AUDIT_WINDOW + 1, end), (AUDIT_WINDOW + 1, end));
+        assert_eq!(audit_window(end + 1, end), (1, AUDIT_WINDOW), "starts over");
+        assert_eq!(audit_window(1, 3), (1, 3), "a short range fits one window");
+    }
 
     #[test]
     fn a_blocked_row_holds_back_every_later_row() {
@@ -1861,5 +1985,278 @@ mod tests {
         let page = vec![1, 2, 3];
         assert_eq!(importable_prefix(page.clone(), |_| true), page);
         assert!(importable_prefix(page, |row| *row > 1).is_empty());
+    }
+}
+
+/// Against a real, migrated PostgreSQL (`PULSE_TEST_DATABASE_URL`, an admin role); skipped when it is unset.
+/// `scripts/verify-local.sh` runs them on its disposable database. Each test works in its own random dataset.
+#[cfg(test)]
+mod db {
+    use super::*;
+
+    async fn pool() -> Option<PgPool> {
+        let url = std::env::var("PULSE_TEST_DATABASE_URL").ok()?;
+        Some(PgPool::connect(&url).await.expect("test database"))
+    }
+    async fn dataset(pool: &PgPool) -> Uuid {
+        sqlx::query_scalar("INSERT INTO ingest.datasets(dataset_id,network_id,activation_height,activation_block_hash,initial_node_commit,initial_enforcer_commit,initial_monitor_commit,initial_event_contract_version,capabilities,creation_reason,source_created_at)
+            VALUES(gen_random_uuid(),'test',1,repeat('0',64),'x','x','x',1,'{}','test',now()) RETURNING dataset_id")
+            .fetch_one(pool).await.unwrap()
+    }
+    fn at(second: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_750_000_000 + i64::from(second), 123_456_000).unwrap()
+    }
+    fn run(dataset_id: Uuid, id: u128) -> SourceRun {
+        SourceRun {
+            run_id: Uuid::from_u128(dataset_id.as_u128() ^ id),
+            dataset_id,
+            source: "enforcer".into(),
+            node_commit: "x".into(),
+            enforcer_commit: "x".into(),
+            monitor_commit: "x".into(),
+            event_contract_version: 9,
+            capabilities: json!([]),
+            status: "running".into(),
+            last_capture_seq: 1,
+            started_at: at(0),
+            finished_at: None,
+            finish_reason: None,
+        }
+    }
+    fn status(dataset_id: Uuid, run_id: Uuid) -> SourceExtractorStatus {
+        SourceExtractorStatus {
+            dataset_id,
+            source: "enforcer".into(),
+            run_id,
+            last_tip_hash: Some(vec![1; 32]),
+            last_tip_height: Some(1),
+            last_error: None,
+            updated_at: at(1),
+        }
+    }
+    fn worker(run_id: Uuid, name: &str) -> SourceWorker {
+        SourceWorker {
+            run_id,
+            worker: name.into(),
+            consecutive_failures: 0,
+            last_error: None,
+            last_success_at: None,
+            last_failure_at: None,
+            updated_at: at(1),
+        }
+    }
+    async fn put_runs(pool: &PgPool, d: Uuid, runs: Vec<SourceRun>) {
+        let mut tx = pool.begin().await.unwrap();
+        import_runs(&mut tx, d, runs).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    async fn put_status(pool: &PgPool, d: Uuid, status: SourceExtractorStatus) -> bool {
+        let mut tx = pool.begin().await.unwrap();
+        let changed = import_extractor_status(&mut tx, d, vec![status])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        changed
+    }
+    async fn put_workers(pool: &PgPool, d: Uuid, workers: Vec<SourceWorker>) -> bool {
+        let mut tx = pool.begin().await.unwrap();
+        let changed = import_worker_status(&mut tx, d, workers).await.unwrap();
+        tx.commit().await.unwrap();
+        changed
+    }
+    /// Physical version of each row, by key: any update or row lock moves it.
+    async fn versions(pool: &PgPool, d: Uuid, table: &str, key: &str) -> Vec<(String, String)> {
+        sqlx::query_as(&format!(
+            "SELECT t.{key}::text,concat_ws(' ',t.ctid,t.xmin,t.xmax) FROM ingest.{table} t
+              JOIN ingest.extractor_runs r USING(run_id) WHERE r.dataset_id=$1 ORDER BY 1"
+        ))
+        .bind(d)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+    async fn cleanup(pool: &PgPool, d: Uuid) {
+        for statement in [
+            "DELETE FROM ingest.worker_status WHERE run_id IN (SELECT run_id FROM ingest.extractor_runs WHERE dataset_id=$1)",
+            "DELETE FROM ingest.extractor_status WHERE dataset_id=$1",
+            "DELETE FROM ingest.extractor_runs WHERE dataset_id=$1",
+            "DELETE FROM ops.import_audit WHERE dataset_id=$1",
+            "DELETE FROM ingest.datasets WHERE dataset_id=$1",
+        ] {
+            sqlx::query(statement).bind(d).execute(pool).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn only_new_or_changed_runs_are_written() {
+        let Some(pool) = pool().await else { return };
+        let d = dataset(&pool).await;
+        let runs = || vec![run(d, 1), run(d, 2)];
+        put_runs(&pool, d, runs()).await;
+        let mut before = versions(&pool, d, "extractor_runs", "run_id").await;
+        assert_eq!(before.len(), 2);
+        put_runs(&pool, d, runs()).await;
+        assert_eq!(
+            versions(&pool, d, "extractor_runs", "run_id").await,
+            before,
+            "an unchanged run is not touched"
+        );
+
+        // Each mutable column on its own, always on the second run.
+        let second = run(d, 2).run_id.to_string();
+        let changes: [fn(&mut SourceRun); 4] = [
+            |run| run.status = "failed".into(),
+            |run| run.last_capture_seq = 2,
+            |run| run.finished_at = Some(at(9)),
+            |run| run.finish_reason = Some("stopped".into()),
+        ];
+        for index in 0..changes.len() {
+            let mut source = run(d, 2);
+            for change in &changes[..=index] {
+                change(&mut source);
+            }
+            put_runs(&pool, d, vec![run(d, 1), source]).await;
+            let after = versions(&pool, d, "extractor_runs", "run_id").await;
+            for (old, new) in before.iter().zip(&after) {
+                assert_eq!(
+                    old != new,
+                    new.0 == second,
+                    "change {index}: {old:?} {new:?}"
+                );
+            }
+            before = after;
+        }
+        let stored: (String, i64, Option<DateTime<Utc>>, Option<String>) = sqlx::query_as(
+            "SELECT status,last_capture_seq,finished_at,finish_reason FROM ingest.extractor_runs WHERE run_id=$1",
+        )
+        .bind(run(d, 2).run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            stored,
+            ("failed".into(), 2, Some(at(9)), Some("stopped".into()))
+        );
+
+        put_runs(&pool, d, vec![run(d, 3)]).await;
+        let added = versions(&pool, d, "extractor_runs", "run_id").await;
+        assert_eq!(added.len(), 3, "a new run is inserted");
+        cleanup(&pool, d).await;
+    }
+
+    #[tokio::test]
+    async fn only_changed_extractor_statuses_are_written() {
+        let Some(pool) = pool().await else { return };
+        let d = dataset(&pool).await;
+        put_runs(&pool, d, vec![run(d, 1), run(d, 2)]).await;
+        let (first, second) = (run(d, 1).run_id, run(d, 2).run_id);
+        assert!(put_status(&pool, d, status(d, first)).await, "new status");
+        let mut before = versions(&pool, d, "extractor_status", "source").await;
+        assert!(!put_status(&pool, d, status(d, first)).await);
+        assert_eq!(
+            versions(&pool, d, "extractor_status", "source").await,
+            before,
+            "an unchanged status is not touched"
+        );
+
+        // A moved tip or timestamp is stored without an announcement.
+        type Change = fn(&mut SourceExtractorStatus, Uuid);
+        let changes: [(Change, bool); 5] = [
+            (|status, _| status.last_tip_hash = Some(vec![2; 32]), false),
+            (|status, _| status.last_tip_height = Some(2), false),
+            (|status, _| status.updated_at = at(2), false),
+            (|status, _| status.last_error = Some("offline".into()), true),
+            (|status, run| status.run_id = run, true),
+        ];
+        for index in 0..changes.len() {
+            let mut source = status(d, first);
+            for (change, _) in &changes[..=index] {
+                change(&mut source, second);
+            }
+            assert_eq!(
+                put_status(&pool, d, source).await,
+                changes[index].1,
+                "change {index}"
+            );
+            let after = versions(&pool, d, "extractor_status", "source").await;
+            assert_ne!(after, before, "change {index} is stored");
+            before = after;
+        }
+        cleanup(&pool, d).await;
+    }
+
+    #[tokio::test]
+    async fn only_changed_workers_are_written() {
+        let Some(pool) = pool().await else { return };
+        let d = dataset(&pool).await;
+        put_runs(&pool, d, vec![run(d, 1)]).await;
+        let id = run(d, 1).run_id;
+        let idle = || worker(id, "idle");
+        assert!(
+            put_workers(&pool, d, vec![idle(), worker(id, "live")]).await,
+            "new workers"
+        );
+        let mut before = versions(&pool, d, "worker_status", "worker").await;
+        assert_eq!(before.len(), 2);
+        assert!(!put_workers(&pool, d, vec![idle(), worker(id, "live")]).await);
+        assert_eq!(
+            versions(&pool, d, "worker_status", "worker").await,
+            before,
+            "an unchanged worker is not touched"
+        );
+
+        // Only a first success, a failure count or an error is announced.
+        type Change = fn(&mut SourceWorker);
+        let changes: [(Change, bool); 6] = [
+            (|worker| worker.last_success_at = Some(at(2)), true),
+            (|worker| worker.last_success_at = Some(at(3)), false),
+            (|worker| worker.updated_at = at(3), false),
+            (|worker| worker.last_failure_at = Some(at(4)), false),
+            (|worker| worker.consecutive_failures = 1, true),
+            (|worker| worker.last_error = Some("offline".into()), true),
+        ];
+        for index in 0..changes.len() {
+            let mut source = worker(id, "live");
+            for (change, _) in &changes[..=index] {
+                change(&mut source);
+            }
+            assert_eq!(
+                put_workers(&pool, d, vec![idle(), source]).await,
+                changes[index].1,
+                "change {index}"
+            );
+            let after = versions(&pool, d, "worker_status", "worker").await;
+            for (old, new) in before.iter().zip(&after) {
+                assert_eq!(
+                    old != new,
+                    new.0 == "live",
+                    "change {index}: {old:?} {new:?}"
+                );
+            }
+            before = after;
+        }
+        cleanup(&pool, d).await;
+    }
+
+    #[tokio::test]
+    async fn audit_progress_is_saved_for_every_stream() {
+        let Some(pool) = pool().await else { return };
+        let d = dataset(&pool).await;
+        let mut connection = pool.acquire().await.unwrap();
+        for progress in [[("a#0", 2_001), ("b#1", 11)], [("a#0", 4_001), ("b#1", 1)]] {
+            let expected = progress.map(|(stream, next)| (stream.to_owned(), next));
+            save_audit_progress(&mut connection, d, expected.to_vec())
+                .await
+                .unwrap();
+            let saved: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT stream,next_id FROM ops.import_audit WHERE dataset_id=$1 ORDER BY stream",
+            )
+            .bind(d)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(saved, expected);
+        }
+        cleanup(&pool, d).await;
     }
 }
