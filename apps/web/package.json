@@ -10,9 +10,9 @@
     "generate:api": "node scripts/generate-api.mjs"
   },
   "dependencies": {
-    "@tanstack/react-query": "5.108.4",
+    "@tanstack/react-query": "5.108.6",
     "echarts": "6.1.0",
-    "lucide-react": "1.87.0",
+    "lucide-react": "1.88.0",
     "motion": "14.14.0",
     "next": "16.5.0",
     "qrcode": "1.5.4",
