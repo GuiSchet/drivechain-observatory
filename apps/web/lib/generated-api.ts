@@ -828,13 +828,15 @@ export interface components {
             half_life_seconds: number;
             /**
              * Format: double
-             * @description The anchor's difficulty × `next_difficulty_factor`.
+             * @description The anchor's difficulty × 2^(−offset / half-life), never below the proof-of-work limit's
+             *     difficulty (65535/65536).
              */
             next_difficulty?: number | null;
             /**
              * Format: double
-             * @description The next block's difficulty divided by the anchor's: 2^(−offset / half-life). The node uses
-             *     an integer approximation of this; checked against mainnet headers, they differ by under 0.02%.
+             * @description The next block's difficulty divided by the anchor's: 2^(−offset / half-life), until the
+             *     proof-of-work limit stops it. The node uses an integer approximation of this; checked
+             *     against mainnet headers, they differ by under 0.02%.
              */
             next_difficulty_factor?: number | null;
             /**

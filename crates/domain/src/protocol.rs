@@ -397,9 +397,11 @@ pub struct AsertSchedule {
     /// block from the anchor to the next one. Positive when blocks came slower than the target,
     /// which lowers difficulty.
     pub schedule_offset_seconds: Option<i64>,
-    /// The next block's difficulty divided by the anchor's: 2^(−offset / half-life). The node uses
-    /// an integer approximation of this; checked against mainnet headers, they differ by under 0.02%.
+    /// The next block's difficulty divided by the anchor's: 2^(−offset / half-life), until the
+    /// proof-of-work limit stops it. The node uses an integer approximation of this; checked
+    /// against mainnet headers, they differ by under 0.02%.
     pub next_difficulty_factor: Option<f64>,
-    /// The anchor's difficulty × `next_difficulty_factor`.
+    /// The anchor's difficulty × 2^(−offset / half-life), never below the proof-of-work limit's
+    /// difficulty (65535/65536).
     pub next_difficulty: Option<f64>,
 }

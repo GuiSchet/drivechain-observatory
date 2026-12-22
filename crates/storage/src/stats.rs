@@ -636,6 +636,17 @@ fn asert_factor(offset: i64) -> f64 {
     (-(offset as f64) / ASERT_HALF_LIFE as f64).exp2()
 }
 
+/// The lowest difficulty eCash mainnet allows: its proof-of-work limit, a target of 2^224 − 1
+/// (`consensus.powLimit` in `src/kernel/chainparams.cpp`), is 0xffff·2^208 / (2^224 − 1) on the
+/// usual scale. ASERT never sets an easier target than that.
+const ECASH_MAINNET_MIN_DIFFICULTY: f64 = 65535.0 / 65536.0;
+
+/// The next block's difficulty from the anchor's and the schedule offset, bounded by the
+/// proof-of-work limit as the node bounds the target.
+fn asert_next_difficulty(anchor_difficulty: f64, offset: i64) -> f64 {
+    (anchor_difficulty * asert_factor(offset)).max(ECASH_MAINNET_MIN_DIFFICULTY)
+}
+
 /// How a network retargets at a height. Bitcoin, Betanet and eCash before its fork adjust every
 /// 2,016 blocks by the measured pace, at most ×4 either way. eCash mainnet from its fork to block
 /// 987,839 adjusts every 288 blocks and moves the target a seventh of the way: new = old × (6T + A) / 7T
@@ -817,7 +828,13 @@ pub async fn network(pool: &PgPool, q: NetworkQuery) -> Result<NetworkResponse, 
             let offset = start_time
                 .zip(t.block_time)
                 .map(|(s, b)| asert_offset(s.timestamp(), b.timestamp(), t.height));
-            let factor = offset.map(asert_factor);
+            let next_difficulty = anchor_difficulty
+                .zip(offset)
+                .map(|(d, o)| asert_next_difficulty(d, o));
+            let factor = match (next_difficulty, anchor_difficulty) {
+                (Some(n), Some(d)) if d > 0.0 => Some(n / d),
+                _ => offset.map(asert_factor),
+            };
             Some(AsertSchedule {
                 activation_height: ECASH_MAINNET_ASERT_HEIGHT,
                 anchor_height,
@@ -827,7 +844,7 @@ pub async fn network(pool: &PgPool, q: NetworkQuery) -> Result<NetworkResponse, 
                 target_spacing_seconds: TARGET_SPACING,
                 schedule_offset_seconds: offset,
                 next_difficulty_factor: factor,
-                next_difficulty: anchor_difficulty.zip(factor).map(|(d, f)| d * f),
+                next_difficulty,
             })
         }
         _ => None,
@@ -860,7 +877,11 @@ pub async fn network(pool: &PgPool, q: NetworkQuery) -> Result<NetworkResponse, 
                 blocks_remaining: start + rule.interval - t.height,
                 epoch_start_time: start_time,
                 mean_spacing_seconds: mean,
-                estimated_adjustment: mean.filter(|m| *m > 0.0).map(|m| rule.adjustment(m)),
+                // On mainnet the epoch that ends at 987,840 hands over to ASERT, which does not
+                // use the epoch's pace: no estimate for it.
+                estimated_adjustment: mean
+                    .filter(|m| *m > 0.0 && !asert_active(&data.network_id, start + rule.interval))
+                    .map(|m| rule.adjustment(m)),
             })
         }
         None => None,
@@ -1200,6 +1221,28 @@ mod tests {
         assert_eq!(asert_factor(0), 1.0);
         assert_eq!(asert_factor(ASERT_HALF_LIFE), 0.5);
         assert_eq!(asert_factor(-ASERT_HALF_LIFE), 2.0);
+        // The epoch before ASERT ends exactly at its activation: no dampened estimate applies.
+        assert_eq!(
+            retarget_rule("mainnet", 973_728, 987_838).epoch_start(987_838) + 288,
+            ECASH_MAINNET_ASERT_HEIGHT
+        );
+    }
+
+    #[test]
+    fn asert_difficulty_stops_at_the_proof_of_work_limit() {
+        // The real anchor, block 987,839.
+        let anchor = difficulty_of_bits(0x181c_90fe);
+        assert_eq!(asert_next_difficulty(anchor, 0), anchor);
+        assert_eq!(asert_next_difficulty(anchor, ASERT_HALF_LIFE), anchor / 2.0);
+        // Seventy-odd half-lives behind schedule: the halvings stop at the limit.
+        assert_eq!(
+            asert_next_difficulty(anchor, 80 * ASERT_HALF_LIFE),
+            ECASH_MAINNET_MIN_DIFFICULTY
+        );
+        assert!((difficulty_of_bits(0x1d00_ffff) - 1.0).abs() < 1e-12);
+        // The limit's target, 2^224 − 1, on the usual scale (difficulty 1 is 0xffff·2^208).
+        let limit = 65535.0 * 2f64.powi(208) / (2f64.powi(224) - 1.0);
+        assert!((ECASH_MAINNET_MIN_DIFFICULTY - limit).abs() < 1e-12);
     }
     #[test]
     fn asert_predicts_every_mainnet_difficulty_since_activation() {
