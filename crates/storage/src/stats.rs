@@ -1234,7 +1234,8 @@ mod tests {
         let anchor = difficulty_of_bits(0x181c_90fe);
         assert_eq!(asert_next_difficulty(anchor, 0), anchor);
         assert_eq!(asert_next_difficulty(anchor, ASERT_HALF_LIFE), anchor / 2.0);
-        // Seventy-odd half-lives behind schedule: the halvings stop at the limit.
+        // The limit is about 35 half-lives (70 days) behind schedule from this anchor: at 80, the
+        // halvings have stopped there.
         assert_eq!(
             asert_next_difficulty(anchor, 80 * ASERT_HALF_LIFE),
             ECASH_MAINNET_MIN_DIFFICULTY
