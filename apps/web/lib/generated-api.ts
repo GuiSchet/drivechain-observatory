@@ -805,6 +805,53 @@ export interface components {
             message: string;
             request_id?: string | null;
         };
+        /**
+         * @description Per-block difficulty adjustment (aserti3-2d, as in Bitcoin Cash). Every block's target
+         *     follows from one anchor block and how far the chain has drifted from one block per
+         *     `target_spacing_seconds` since then: each `half_life_seconds` behind schedule halves the
+         *     difficulty, and each ahead doubles it.
+         */
+        AsertSchedule: {
+            /**
+             * Format: int32
+             * @description The first block whose difficulty this rule sets.
+             */
+            activation_height: number;
+            /** Format: double */
+            anchor_difficulty?: number | null;
+            /**
+             * Format: int32
+             * @description The block before activation, whose difficulty is the reference.
+             */
+            anchor_height: number;
+            /** Format: int64 */
+            half_life_seconds: number;
+            /**
+             * Format: double
+             * @description The anchor's difficulty × `next_difficulty_factor`.
+             */
+            next_difficulty?: number | null;
+            /**
+             * Format: double
+             * @description The next block's difficulty divided by the anchor's: 2^(−offset / half-life). The node uses
+             *     an integer approximation of this; checked against mainnet headers, they differ by under 0.02%.
+             */
+            next_difficulty_factor?: number | null;
+            /**
+             * Format: int64
+             * @description Seconds from the schedule start to the tip's timestamp, minus the target spacing for every
+             *     block from the anchor to the next one. Positive when blocks came slower than the target,
+             *     which lowers difficulty.
+             */
+            schedule_offset_seconds?: number | null;
+            /**
+             * Format: date-time
+             * @description Timestamp of the anchor's parent, where the schedule starts.
+             */
+            schedule_start_time?: string | null;
+            /** Format: int64 */
+            target_spacing_seconds: number;
+        };
         BidStats: {
             /** Format: int64 */
             committed_next_block: number;
@@ -1272,6 +1319,7 @@ export interface components {
         };
         /** @description L1 block pace, difficulty and estimated hashrate from the selected chain's headers. */
         NetworkResponse: {
+            asert?: components["schemas"]["AsertSchedule"] | null;
             /**
              * Format: int32
              * @description Selected headers in the window; fewer than `window_blocks` when the chain is shorter or headers are missing.
