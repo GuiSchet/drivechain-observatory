@@ -612,10 +612,45 @@ pub struct NetworkQuery {
 }
 const TARGET_SPACING: i64 = 600;
 
+/// eCash mainnet sets every block's difficulty with aserti3-2d from this height on
+/// (`ecash-com/bitcoin` fbe09f6a: `consensus.ecash_asert_height` in `src/kernel/chainparams.cpp`,
+/// `GetNextASERTWorkRequired` in `src/pow.cpp`). The block before it is the anchor.
+const ECASH_MAINNET_ASERT_HEIGHT: i32 = 987_840;
+const ASERT_HALF_LIFE: i64 = 2 * 24 * 60 * 60;
+
+/// Whether ASERT sets the difficulty of the block at `height`.
+fn asert_active(network_id: &str, height: i32) -> bool {
+    network_id == "mainnet" && height >= ECASH_MAINNET_ASERT_HEIGHT
+}
+
+/// How far the chain has drifted from the schedule when the block after `tip_height` is mined,
+/// as the node computes it: time from the anchor's parent to the tip, minus the target spacing
+/// for each block from the anchor to the next block.
+fn asert_offset(schedule_start: i64, tip_time: i64, tip_height: i32) -> i64 {
+    let blocks = i64::from(tip_height) - i64::from(ECASH_MAINNET_ASERT_HEIGHT - 1) + 1;
+    tip_time - schedule_start - TARGET_SPACING * blocks
+}
+
+/// The next block's difficulty relative to the anchor's for a schedule offset.
+fn asert_factor(offset: i64) -> f64 {
+    (-(offset as f64) / ASERT_HALF_LIFE as f64).exp2()
+}
+
+/// The lowest difficulty eCash mainnet allows: its proof-of-work limit, a target of 2^224 − 1
+/// (`consensus.powLimit` in `src/kernel/chainparams.cpp`), is 0xffff·2^208 / (2^224 − 1) on the
+/// usual scale. ASERT never sets an easier target than that.
+const ECASH_MAINNET_MIN_DIFFICULTY: f64 = 65535.0 / 65536.0;
+
+/// The next block's difficulty from the anchor's and the schedule offset, bounded by the
+/// proof-of-work limit as the node bounds the target.
+fn asert_next_difficulty(anchor_difficulty: f64, offset: i64) -> f64 {
+    (anchor_difficulty * asert_factor(offset)).max(ECASH_MAINNET_MIN_DIFFICULTY)
+}
+
 /// How a network retargets at a height. Bitcoin, Betanet and eCash before its fork adjust every
-/// 2,016 blocks by the measured pace, at most ×4 either way. eCash mainnet from its fork adjusts
-/// every 288 blocks and moves the target a seventh of the way: new = old × (6T + A) / 7T
-/// (`ecash-com/bitcoin` 5bd8690, `src/pow.cpp`).
+/// 2,016 blocks by the measured pace, at most ×4 either way. eCash mainnet from its fork to block
+/// 987,839 adjusts every 288 blocks and moves the target a seventh of the way: new = old × (6T + A) / 7T
+/// (`ecash-com/bitcoin` 5bd8690, `src/pow.cpp`). From 987,840 it uses ASERT instead (`asert_active`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RetargetRule {
     interval: i32,
@@ -768,7 +803,54 @@ pub async fn network(pool: &PgPool, q: NetworkQuery) -> Result<NetworkResponse, 
         }
     }
     let tip = series.first().cloned();
+    let asert = match &tip {
+        Some(t) if asert_active(&data.network_id, t.height + 1) => {
+            let anchor_height = ECASH_MAINNET_ASERT_HEIGHT - 1;
+            let rows = sqlx::query(&format!(
+                "SELECT height,block_time,per_block_work FROM ({header} AND m.height=ANY($3)) x"
+            ))
+            .bind(data.dataset_id)
+            .bind(meta.projection_generation)
+            .bind(vec![anchor_height - 1, anchor_height])
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut start_time: Option<DateTime<Utc>> = None;
+            let mut anchor_difficulty = None;
+            for r in rows {
+                let height: i32 = r.try_get("height")?;
+                if height == anchor_height {
+                    let work: Option<String> = r.try_get("per_block_work")?;
+                    anchor_difficulty = work.as_deref().and_then(difficulty);
+                } else {
+                    start_time = r.try_get("block_time")?;
+                }
+            }
+            let offset = start_time
+                .zip(t.block_time)
+                .map(|(s, b)| asert_offset(s.timestamp(), b.timestamp(), t.height));
+            let next_difficulty = anchor_difficulty
+                .zip(offset)
+                .map(|(d, o)| asert_next_difficulty(d, o));
+            let factor = match (next_difficulty, anchor_difficulty) {
+                (Some(n), Some(d)) if d > 0.0 => Some(n / d),
+                _ => offset.map(asert_factor),
+            };
+            Some(AsertSchedule {
+                activation_height: ECASH_MAINNET_ASERT_HEIGHT,
+                anchor_height,
+                anchor_difficulty,
+                schedule_start_time: start_time,
+                half_life_seconds: ASERT_HALF_LIFE,
+                target_spacing_seconds: TARGET_SPACING,
+                schedule_offset_seconds: offset,
+                next_difficulty_factor: factor,
+                next_difficulty,
+            })
+        }
+        _ => None,
+    };
     let retarget = match &tip {
+        Some(_) if asert.is_some() => None,
         Some(t) => {
             let rule = retarget_rule(&data.network_id, data.activation_height, t.height);
             let start = rule.epoch_start(t.height);
@@ -795,7 +877,11 @@ pub async fn network(pool: &PgPool, q: NetworkQuery) -> Result<NetworkResponse, 
                 blocks_remaining: start + rule.interval - t.height,
                 epoch_start_time: start_time,
                 mean_spacing_seconds: mean,
-                estimated_adjustment: mean.filter(|m| *m > 0.0).map(|m| rule.adjustment(m)),
+                // On mainnet the epoch that ends at 987,840 hands over to ASERT, which does not
+                // use the epoch's pace: no estimate for it.
+                estimated_adjustment: mean
+                    .filter(|m| *m > 0.0 && !asert_active(&data.network_id, start + rule.interval))
+                    .map(|m| rule.adjustment(m)),
             })
         }
         None => None,
@@ -848,6 +934,11 @@ pub async fn network(pool: &PgPool, q: NetworkQuery) -> Result<NetworkResponse, 
     let current_epoch = retarget
         .as_ref()
         .and_then(|r| epoch_pace(&series, r.epoch_start_height));
+    let adjustment_note = if asert.is_some() {
+        "Difficulty follows ASERT: it changes on every block, from the anchor's difficulty and the drift from one block per 10 minutes since it, halving for each 2 days behind schedule."
+    } else {
+        "The retarget estimate assumes the rest of the epoch keeps the pace so far; early in an epoch it is noisy."
+    };
     Ok(NetworkResponse {
         meta,
         branch,
@@ -859,11 +950,12 @@ pub async fn network(pool: &PgPool, q: NetworkQuery) -> Result<NetworkResponse, 
         hashrate_hps,
         retarget,
         current_epoch,
+        asert,
         series,
         notes: vec![
             "Block times are set by miners and need not increase, so intervals can be negative and the hashrate is an estimate.".to_owned(),
             "Difficulty is block work × 65535 / 2^48, from each header's target.".to_owned(),
-            "The retarget estimate assumes the rest of the epoch keeps the pace so far; early in an epoch it is noisy.".to_owned(),
+            adjustment_note.to_owned(),
             "Bids count only those the monitor saw before each block was mined.".to_owned(),
         ],
     })
@@ -1063,5 +1155,118 @@ mod tests {
         // A Betanet header: ECPool reports 10677035599.896063 for it.
         let d = difficulty("45858218460663607040").unwrap();
         assert!((d - 10_677_035_599.896_063).abs() < 0.01);
+    }
+    /// Mainnet headers (height, timestamp, nBits) from 987,838 to 987,860 and from 987,995 to
+    /// 988,014, read from explorer.ecash.ninja on 2026-12-22.
+    const ASERT_HEADERS: &[(i32, i64, u32)] = &[
+        (987838, 1797845353, 0x181c90fe),
+        (987839, 1797845976, 0x181c90fe),
+        (987840, 1797846009, 0x181c91a9),
+        (987841, 1797846887, 0x181c8125),
+        (987842, 1797847143, 0x181c894a),
+        (987843, 1797848252, 0x181c7f31),
+        (987844, 1797848234, 0x181c8e17),
+        (987845, 1797849335, 0x181c7c11),
+        (987846, 1797849725, 0x181c8aaf),
+        (987847, 1797851345, 0x181c847e),
+        (987848, 1797851821, 0x181ca266),
+        (987849, 1797852417, 0x181c9eb7),
+        (987850, 1797852886, 0x181c9e9b),
+        (987851, 1797852992, 0x181c9acf),
+        (987852, 1797853127, 0x181c8c4e),
+        (987853, 1797853697, 0x181c7ebf),
+        (987854, 1797853907, 0x181c7de9),
+        (987855, 1797854176, 0x181c7287),
+        (987856, 1797855069, 0x181c68d2),
+        (987857, 1797856210, 0x181c715b),
+        (987858, 1797856680, 0x181c8133),
+        (987859, 1797856925, 0x181c7d5a),
+        (987860, 1797857582, 0x181c7307),
+        (987995, 1797955463, 0x181e616b),
+        (987996, 1797955776, 0x181e73b8),
+        (987997, 1797956533, 0x181e6aca),
+        (987998, 1797957335, 0x181e6f97),
+        (987999, 1797958298, 0x181e75f3),
+        (988000, 1797958664, 0x181e8155),
+        (988001, 1797958744, 0x181e7a14),
+        (988002, 1797959269, 0x181e69c9),
+        (988003, 1797959634, 0x181e6771),
+        (988004, 1797959975, 0x181e6014),
+        (988005, 1797959980, 0x181e580b),
+        (988006, 1797960510, 0x181e4569),
+        (988007, 1797960535, 0x181e434a),
+        (988008, 1797960990, 0x181e316f),
+        (988009, 1797962269, 0x181e2cdc),
+        (988010, 1797962583, 0x181e4210),
+        (988011, 1797964141, 0x181e3922),
+        (988012, 1797964443, 0x181e56ee),
+        (988013, 1797965188, 0x181e4dab),
+        (988014, 1797966401, 0x181e5221),
+    ];
+    /// The difficulty of a compact target, as Bitcoin Core's `GetDifficulty` computes it.
+    fn difficulty_of_bits(bits: u32) -> f64 {
+        let exponent = (bits >> 24) as i32;
+        65535.0 / f64::from(bits & 0x00ff_ffff) * 256f64.powi(0x1d - exponent)
+    }
+    #[test]
+    fn asert_starts_at_987840_on_mainnet_only() {
+        assert!(!asert_active("mainnet", 987_839));
+        assert!(asert_active("mainnet", 987_840));
+        assert!(!asert_active("betanet", 990_000));
+        // The first ASERT block is one spacing after the anchor: on schedule if the anchor came
+        // 600 s after its parent.
+        assert_eq!(asert_offset(1_000, 1_600, 987_839), 0);
+        assert_eq!(asert_offset(1_000, 2_200, 987_840), 0);
+        assert_eq!(asert_offset(1_000, 2_800, 987_840), 600);
+        assert_eq!(asert_factor(0), 1.0);
+        assert_eq!(asert_factor(ASERT_HALF_LIFE), 0.5);
+        assert_eq!(asert_factor(-ASERT_HALF_LIFE), 2.0);
+        // The epoch before ASERT ends exactly at its activation: no dampened estimate applies.
+        assert_eq!(
+            retarget_rule("mainnet", 973_728, 987_838).epoch_start(987_838) + 288,
+            ECASH_MAINNET_ASERT_HEIGHT
+        );
+    }
+
+    #[test]
+    fn asert_difficulty_stops_at_the_proof_of_work_limit() {
+        // The real anchor, block 987,839.
+        let anchor = difficulty_of_bits(0x181c_90fe);
+        assert_eq!(asert_next_difficulty(anchor, 0), anchor);
+        assert_eq!(asert_next_difficulty(anchor, ASERT_HALF_LIFE), anchor / 2.0);
+        // The limit is about 35 half-lives (70 days) behind schedule from this anchor: at 80, the
+        // halvings have stopped there.
+        assert_eq!(
+            asert_next_difficulty(anchor, 80 * ASERT_HALF_LIFE),
+            ECASH_MAINNET_MIN_DIFFICULTY
+        );
+        assert!((difficulty_of_bits(0x1d00_ffff) - 1.0).abs() < 1e-12);
+        // The limit's target, 2^224 − 1, on the usual scale (difficulty 1 is 0xffff·2^208).
+        let limit = 65535.0 * 2f64.powi(208) / (2f64.powi(224) - 1.0);
+        assert!((ECASH_MAINNET_MIN_DIFFICULTY - limit).abs() < 1e-12);
+    }
+    #[test]
+    fn asert_predicts_every_mainnet_difficulty_since_activation() {
+        let at = |h: i32| ASERT_HEADERS.iter().find(|b| b.0 == h).copied();
+        let (_, start, _) = at(ECASH_MAINNET_ASERT_HEIGHT - 2).unwrap();
+        let (_, _, anchor_bits) = at(ECASH_MAINNET_ASERT_HEIGHT - 1).unwrap();
+        let anchor = difficulty_of_bits(anchor_bits);
+        let mut checked = 0;
+        for &(height, _, bits) in ASERT_HEADERS {
+            let Some((_, previous_time, _)) = at(height - 1) else {
+                continue;
+            };
+            if !asert_active("mainnet", height) {
+                continue;
+            }
+            let predicted = anchor * asert_factor(asert_offset(start, previous_time, height - 1));
+            let actual = difficulty_of_bits(bits);
+            assert!(
+                (predicted / actual - 1.0).abs() < 2e-4,
+                "block {height}: predicted {predicted}, header {actual}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 40);
     }
 }

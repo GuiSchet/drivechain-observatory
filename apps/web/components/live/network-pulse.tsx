@@ -17,7 +17,7 @@ const MIN_EPOCH_BLOCKS = 6;
 export function NetworkPulse({ technical }: { technical: boolean }) {
   const net = useNetworkStats(144), observatory = useObservatory(), unit = useUnit(), now = useNow(1_000);
   const auctions = useQuery({ queryKey: ["bmm"], queryFn: getAuctions, refetchInterval: FALLBACK_POLL_MS });
-  const d = net.data, tip = d?.tip, r = d?.retarget, data = observatory.data, state = object(data?.state);
+  const d = net.data, tip = d?.tip, r = d?.retarget, a = d?.asert ?? undefined, data = observatory.data, state = object(data?.state);
   const active = activeSidechains(data);
   const values = Object.values(object(state.treasury)).map(v => sats(object(v).value_sats)).filter((v): v is bigint => v !== undefined);
   const locked = values.reduce((a, b) => a + b, BigInt(0)).toString();
@@ -36,6 +36,8 @@ export function NetworkPulse({ technical }: { technical: boolean }) {
     : ` · includes a difficulty change of ${change} at block ${n(epoch.from_height)}, ${n(epoch.blocks)} blocks ago`) : "";
   const known_bids = bidsKnown(auctions.data);
   const age = tip?.block_time ? (now - Date.parse(tip.block_time)) / 1000 : undefined;
+  // Under ASERT the drift from the 10-minute schedule since the anchor sets the next difficulty.
+  const drift = a?.schedule_offset_seconds, next = a?.next_difficulty != null && tip?.difficulty ? a.next_difficulty / tip.difficulty : undefined;
   return <section className="pulse" aria-label="The network right now">
     <div className="stat-grid pulse-grid">
       <Stat label="Latest L1 block" value={tip ? `#${n(tip.height)}` : "…"}
@@ -45,10 +47,11 @@ export function NetworkPulse({ technical }: { technical: boolean }) {
         hint={d ? <>average of {span}{technical && median != null ? `, median ${formatDuration(median)}` : ""}; the target is 10 min{age != null && age > 3 * 600 ? ` · ${formatDuration(age)} since the last one` : ""}{mixed}</> : undefined}
         method={<Method source="Timestamps in the headers of the selected chain." how="The mean of the gaps between consecutive blocks." limits="Miners set timestamps, so single gaps can be wrong or negative."/>}/>
       <Stat label="Difficulty" value={tip?.difficulty != null ? formatDifficulty(tip.difficulty, !technical) : "…"}
-        hint={r ? <>
+        hint={a ? <>
+          adjusts on every block{drift != null ? ` · the chain runs ${formatDuration(Math.abs(drift))} ${drift > 0 ? "behind" : "ahead of"} schedule since block ${n(a.anchor_height)}` : ""}{technical && next != null ? ` · next block ≈ ×${next.toFixed(3)}` : ""}</> : r ? <>
           <span className="meter" role="img" aria-label={`${n(r.blocks_into_epoch)} of ${n(r.interval_blocks)} blocks into this period`}><span style={{ width: `${(r.blocks_into_epoch / r.interval_blocks) * 100}%` }}/></span>
           next adjustment at block {n(r.next_retarget_height)}, in {n(r.blocks_remaining)} blocks{technical && r.estimated_adjustment != null ? ` · estimated ×${r.estimated_adjustment.toFixed(2)}` : ""}</> : undefined}
-        method={<Method source="The newest header's proof-of-work target." how={`Block work × 65535 / 2^48. Every ${n(r?.interval_blocks ?? 2016)} blocks it is adjusted toward one block per 10 minutes; the estimate divides 10 minutes by this period's average gap, limited to ×0.25–×4${r && r.interval_blocks !== 2016 ? ", and moves a seventh of the way there, as this network's rule does (×0.70–×1.12)" : ""}.`} limits="The estimate is noisy early in a period."/>}/>
+        method={a ? <Method source="The newest header's proof-of-work target, and the anchor block's." how={`Block work × 65535 / 2^48. From block ${n(a.activation_height)} this network sets every block's difficulty with ASERT: starting from block ${n(a.anchor_height)}'s, it halves for every 2 days the chain falls behind one block per 10 minutes, and doubles for every 2 days ahead.`} limits="Miners set timestamps, so the drift moves with them."/> : <Method source="The newest header's proof-of-work target." how={`Block work × 65535 / 2^48. Every ${n(r?.interval_blocks ?? 2016)} blocks it is adjusted toward one block per 10 minutes; the estimate divides 10 minutes by this period's average gap, limited to ×0.25–×4${r && r.interval_blocks !== 2016 ? ", and moves a seventh of the way there, as this network's rule does (×0.70–×1.12)" : ""}.`} limits="The estimate is noisy early in a period."/>}/>
       <Stat label="Estimated hashrate" value={hashrate != null ? formatHashrate(hashrate) : "…"}
         hint={d ? `over ${span}${lead && d.hashrate_hps != null ? ` · ${formatHashrate(d.hashrate_hps)} over the last ${n(d.blocks)}, mixing both difficulties` : mixed}` : undefined}
         method={<Method source="Work and timestamps of the selected chain's headers." how="Total work of the blocks divided by the time they took." limits="An estimate: it depends on miner-set timestamps and on luck."/>}/>

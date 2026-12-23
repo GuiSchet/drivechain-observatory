@@ -326,6 +326,9 @@ pub struct NetworkResponse {
     /// window reaches back past a retarget that changed difficulty, so the window figures mix two
     /// difficulties and describe neither.
     pub current_epoch: Option<EpochPace>,
+    /// Set when the next block's difficulty follows ASERT (eCash mainnet from block 987,840);
+    /// `retarget` and `current_epoch` are then null, since difficulty changes on every block.
+    pub asert: Option<AsertSchedule>,
     /// Newest first.
     pub series: Vec<NetworkBlock>,
     pub notes: Vec<String>,
@@ -374,4 +377,31 @@ pub struct RetargetEpoch {
     /// spacing, limited to 0.25–4 like the retarget rule, and on eCash mainnet from its fork dampened to
     /// 7r / (6r + 1); noisy early in an epoch.
     pub estimated_adjustment: Option<f64>,
+}
+/// Per-block difficulty adjustment (aserti3-2d, as in Bitcoin Cash). Every block's target
+/// follows from one anchor block and how far the chain has drifted from one block per
+/// `target_spacing_seconds` since then: each `half_life_seconds` behind schedule halves the
+/// difficulty, and each ahead doubles it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AsertSchedule {
+    /// The first block whose difficulty this rule sets.
+    pub activation_height: i32,
+    /// The block before activation, whose difficulty is the reference.
+    pub anchor_height: i32,
+    pub anchor_difficulty: Option<f64>,
+    /// Timestamp of the anchor's parent, where the schedule starts.
+    pub schedule_start_time: Option<DateTime<Utc>>,
+    pub half_life_seconds: i64,
+    pub target_spacing_seconds: i64,
+    /// Seconds from the schedule start to the tip's timestamp, minus the target spacing for every
+    /// block from the anchor to the next one. Positive when blocks came slower than the target,
+    /// which lowers difficulty.
+    pub schedule_offset_seconds: Option<i64>,
+    /// The next block's difficulty divided by the anchor's: 2^(−offset / half-life), until the
+    /// proof-of-work limit stops it. The node uses an integer approximation of this; checked
+    /// against mainnet headers, they differ by under 0.02%.
+    pub next_difficulty_factor: Option<f64>,
+    /// The anchor's difficulty × 2^(−offset / half-life), never below the proof-of-work limit's
+    /// difficulty (65535/65536).
+    pub next_difficulty: Option<f64>,
 }
